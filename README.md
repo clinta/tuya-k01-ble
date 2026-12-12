@@ -26,7 +26,8 @@ directly from GitHub.
 
 Enable Bluetooth in Home Assistant and use a local adapter or an ESPHome
 proxy with active connections enabled. Choose **Refresh** on the device
-page to check the connection. A physical proxy has not yet been tested.
+page to check the connection. Live status reads have been verified with
+both a local Bluetooth adapter and an ESPHome Bluetooth proxy.
 
 ## Other setup options
 

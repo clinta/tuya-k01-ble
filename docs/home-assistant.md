@@ -190,10 +190,12 @@ audit log. Home Assistant may retain events in recorder history.
 
 ## Verification
 
-Tested with Home Assistant Core 2026.12.2 on Python 3.14. The local
-Bluetooth manager read all seven status fields from Test knob. Core setup,
-entity controls and member actions were exercised with a simulated lock.
-A physical ESPHome proxy and live Home Assistant writes remain unverified.
+Tested with Home Assistant Core 2026.12 on Python 3.14. We verified
+Marketplace installation, manual setup with Tuya API Explorer credentials
+and live K01 status reads using a local adapter and an ESPHome Bluetooth
+proxy. A manual refresh can take tens of seconds if a connection retries.
+Home Assistant control and member actions were tested with a simulated
+lock. Live writes from Home Assistant remain unverified.
 
 To run the Core smoke test, use an isolated environment with Home Assistant,
 its Bluetooth and USB manifest dependencies and aiohasupervisor.
