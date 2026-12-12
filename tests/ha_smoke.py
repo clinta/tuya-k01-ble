@@ -431,6 +431,47 @@ async def main():
                         blocking=True,
                     )
                     assert hass.states.get("lock.desk").state == "unknown"
+                    runtime = entry.runtime_data
+                    warm = runtime.idle_lock
+                    with patch.object(
+                        FakeKnob,
+                        "update",
+                        side_effect=AssertionError("Redundant request"),
+                    ):
+
+                        async def motor_command(knob, action, value):
+                            assert action == "unlock"
+                            knob.report([SimpleNamespace(id=47, value=True)])
+
+                        with patch.object(FakeKnob, "command", motor_command):
+                            await call("lock", "unlock")
+                    assert runtime.idle_lock is warm and runtime.cancel_check
+                    assert hass.states.get("lock.desk").state == "unlocked"
+                    warm.report([SimpleNamespace(id=8, value=0)])
+                    assert hass.states.get("lock.desk").state == "unlocked"
+                    warm.report([SimpleNamespace(id=47, value=False)])
+                    assert hass.states.get("lock.desk").state == "locked"
+                    assert runtime.cancel_check is None
+                    await runtime.close_idle()
+                    assert warm.report is None
+                    assert hass.states.get("lock.desk").state == "locked"
+                    with (
+                        patch.object(coordinator, "WRITE_TIMEOUT", 0.05),
+                        patch.object(
+                            FakeKnob, "command", return_value=None
+                        ) as no_motor,
+                    ):
+                        try:
+                            await call("lock", "lock")
+                        except coordinator.MotorUnconfirmed:
+                            pass
+                        else:
+                            raise AssertionError("Missing motor report accepted")
+                        no_motor.assert_awaited_once()
+                        assert hass.states.get("switch.desk_auto_lock").state == "on"
+                        assert hass.states.get("lock.desk").state == "unknown"
+                    await runtime.async_refresh()
+                    assert hass.states.get("lock.desk").state == "unknown"
                     assert await hass.config_entries.async_unload(entry.entry_id)
             print("HA setup, entities, actions and unload passed")
         await hass.async_stop(force=True)

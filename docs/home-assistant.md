@@ -137,7 +137,13 @@ the door or change permissions.
 
 On the a0wnqgxs variant, a routine refresh may omit motor state and
 volume. Home Assistant shows these as unknown until the knob reports
-them. Auto-lock is a separate setting and does not establish motor state.
+them. Firmware 1.7 sent motor changes during an unlock and automatic
+relock, even though it omitted motor state from a fresh status request.
+The integration listens for those changes while the connection stays
+open. A later refresh without a motor report returns the state to unknown.
+A Lock command on an already locked knob may produce no motor report.
+Check the physical lock if Home Assistant cannot confirm the command.
+Auto-lock is a separate setting and does not establish motor state.
 
 State is the last motor report, not a door contact sensor. Changes made
 outside Home Assistant may be stale until the next refresh. After an
