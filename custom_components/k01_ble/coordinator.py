@@ -109,9 +109,15 @@ class KnobCoordinator(DataUpdateCoordinator):
                     raise HomeAssistantError("Invalid K01 report. Check lock state")
                 return reports, result
             except (BleakError, TuyaBLEError, TimeoutError, ValueError) as exc:
-                if operation_started or attempt:
+                if operation_started:
                     raise HomeAssistantError(
                         "K01 operation unconfirmed. Refresh before retrying"
+                    ) from exc
+                if attempt:
+                    raise HomeAssistantError(
+                        f"K01 Bluetooth setup failed ({type(exc).__name__}). "
+                        "Close Smart Life and check adapter or proxy range. "
+                        "Home Assistant will retry automatically."
                     ) from exc
             finally:
                 try:

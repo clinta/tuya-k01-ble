@@ -31,18 +31,26 @@ If your project already lists the lock, skip to **Find the device values**.
 
 ### Find the device values
 
-1. In the phone app, open the lock's settings and **Device Information**.
-   Find the Bluetooth MAC and Virtual ID. Match that ID to the device in the
-   project. Use the knob's MAC, never the gateway or proxy address.
-2. Open **Cloud → API Explorer** in the developer console. Select the linked
-   project and the data center that lists your lock. Search for **Query
-   Device Details** under Device Management, enter the device ID in
-   `device_id`, and submit the request. Use the fields inside `result`.
-   Check the product and category before proceeding. Other Tuya knobs may
-   use different commands.
-3. Under Device Control, run **Query Properties** for the same device
-   (`GET /v2.0/cloud/thing/{device_id}/shadow/properties`). Find the item
-   whose `code` is `ble_unlock_check`. Copy just its `value`, preserving
+1. In Smart Life, open the knob, tap the pencil in the upper right, then
+   **Device Information**. Copy **Virtual ID** and **Mac**. Use the knob's
+   address, never the gateway or proxy address. Back out to the home screen
+   so the app releases the Bluetooth connection.
+2. In **Devices → All Devices**, match the **Device ID** to the Virtual ID.
+   A Bluetooth-only lock can show **Offline** here and still work locally.
+3. Open **API Explorer** in the developer console. Check **Switch Project**,
+   the data center and the **IoT Core** API group. Search for **Query Device
+   Details** under **Device Management**. Choose the single-device query,
+   not the similarly named bulk query. Paste the Virtual ID into
+   `device_id` and select **Submit Request**.
+4. Read `result` under **Debugging Result**. Check that `id` matches the
+   Virtual ID, then check the product and category below. Your app's name
+   for the knob can appear under `custom_name` while `name` is generic.
+   Ignore any example response with a different ID.
+5. Under **Device Control**, open **Query Properties**
+   (`GET /v2.0/cloud/thing/{device_id}/shadow/properties`). Enter the same
+   `device_id`, leave `codes` blank and select **Submit Request**. In
+   `result.properties`, find the item whose `code` is `ble_unlock_check`.
+   Copy just its `value`, preserving
    any trailing `=` characters. Leave it base64 encoded. See Tuya's
    [API list](https://developer.tuya.com/en/docs/iot/authentication-app-package?id=Kdjhfsuoj5ffj).
 
@@ -89,8 +97,17 @@ chat. Re-pairing a lock can change its credentials.
    choose **Import an existing CLI profile** instead and paste the contents
    of `~/.config/bt-doorknob/desk.json` or the matching named profile.
 4. Choose the polling interval in minutes. The default is 30. Choose 0 for
-   manual refresh only. Confirm the battery level and motor state with
-   **Refresh** before using the lock in an automation.
+   manual refresh only. Select **Submit**, then **Finish**.
+5. Check the integration entry under **Settings → Devices & services**.
+   **Success** means Home Assistant saved the configuration. The first
+   Bluetooth read can still be pending. Wait for the device and entities
+   to appear, then use **Refresh** to confirm battery level and lock state.
+
+If the entry says **Initializing** or **Failed setup, will retry**, there
+may be no Refresh button yet. Close the phone app, move the knob near a
+connectable adapter or active proxy and let Home Assistant retry. You do
+not need to add the device again. Seeing a Bluetooth advertisement alone
+does not establish that the proxy can sustain a connection.
 
 The saved settings contain secrets that allow control of the lock. Use a trusted
 Home Assistant connection and protect its configuration storage and backups.
@@ -179,7 +196,7 @@ entity controls and member actions were exercised with a simulated lock.
 A physical ESPHome proxy and live Home Assistant writes remain unverified.
 
 To run the Core smoke test, use an isolated environment with Home Assistant,
-its Bluetooth and USB manifest dependencies, aiohasupervisor and pycryptodome.
+its Bluetooth and USB manifest dependencies and aiohasupervisor.
 From the repository root run `PYTHONPATH=. python tests/ha_smoke.py`. It
 simulates a failed write to verify that the lock becomes unavailable and
 recovers with Refresh.

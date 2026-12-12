@@ -11,8 +11,6 @@ from struct import pack, unpack
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
-from bleak.exc import BleakDBusError
-from bleak_retry_connector import BLEAK_BACKOFF_TIME
 from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS
 from bleak_retry_connector import (
     BleakClientWithServiceCache,
@@ -20,7 +18,7 @@ from bleak_retry_connector import (
     BleakNotFoundError,
     establish_connection,
 )
-from Crypto.Cipher import AES
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .const import (
     CHARACTERISTIC_NOTIFY,
@@ -449,8 +447,8 @@ class TuyaBLEDevice:
                     raw_uuid = manufacturer_data[6:]
                     if raw_product_id:
                         key = hashlib.md5(raw_product_id).digest()
-                        cipher = AES.new(key, AES.MODE_CBC, key)
-                        raw_uuid = cipher.decrypt(raw_uuid)
+                        decryptor = Cipher(algorithms.AES(key), modes.CBC(key)).decryptor()
+                        raw_uuid = decryptor.update(raw_uuid) + decryptor.finalize()
                         self._uuid = raw_uuid.decode("utf-8")
 
     @property
@@ -617,7 +615,6 @@ class TuyaBLEDevice:
 
     def _disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Disconnected callback."""
-        was_paired = self._is_paired
         self._is_paired = False
         self._fire_disconnected_callbacks()
         if self._expected_disconnect:
@@ -633,22 +630,6 @@ class TuyaBLEDevice:
             self.address,
             self.rssi,
         )
-        if was_paired and self.is_advertisement_gated:
-            # On-demand device: the lock hangs up idle links by design.
-            # Reconnecting would loop forever, drain its battery, hold a
-            # proxy slot and lock out the phone app. Connect on next use.
-            _LOGGER.debug(
-                "%s: Disconnected (on-demand device, not reconnecting)",
-                self.address,
-            )
-            return
-        if was_paired:
-            _LOGGER.debug(
-                "%s: Scheduling reconnect; RSSI: %s",
-                self.address,
-                self.rssi,
-            )
-            asyncio.create_task(self._reconnect())
 
     async def soft_disconnect(self) -> None:
         """Drop the current link without disabling future connects
@@ -694,8 +675,10 @@ class TuyaBLEDevice:
             self._expected_disconnect = True
             self._client = None
             if client and client.is_connected:
-                await client.stop_notify(self._characteristic_notify)
-                await client.disconnect()
+                try:
+                    await client.stop_notify(self._characteristic_notify)
+                finally:
+                    await client.disconnect()
         async with self._seq_num_lock:
             self._current_seq_num = 1
 
@@ -745,144 +728,40 @@ class TuyaBLEDevice:
             await asyncio.sleep(0.01)
             if self._client and self._client.is_connected and self._is_paired:
                 return
-            # Each gated attempt can wait ADVERTISEMENT_WAIT_SECONDS, so a
-            # handful of attempts already covers several minutes.
-            attempts_count = 4 if self.is_advertisement_gated else 100
-            while attempts_count > 0:
-                attempts_count -= 1
-                if attempts_count == 0:
-                    _LOGGER.error(
-                        "%s: Connecting, all attempts failed; RSSI: %s",
-                        self.address,
-                        self.rssi,
-                    )
-                    raise BleakNotFoundError()
-                if self.is_advertisement_gated:
-                    # Do not hold global_connect_lock while waiting, so other
-                    # devices can still connect in the meantime.
-                    _LOGGER.debug(
-                        "%s: Waiting up to %ss for the device to advertise",
-                        self.address,
-                        ADVERTISEMENT_WAIT_SECONDS,
-                    )
-                    if not await self.wait_for_advertisement(
-                        ADVERTISEMENT_WAIT_SECONDS
-                    ):
-                        _LOGGER.debug(
-                            "%s: No advertisement within %ss; device asleep"
-                            " or out of range",
-                            self.address,
-                            ADVERTISEMENT_WAIT_SECONDS,
-                        )
-                        continue
-                try:
-                    async with global_connect_lock:
-                        _LOGGER.debug(
-                            "%s: Connecting; RSSI: %s", self.address, self.rssi
-                        )
-                        client = await establish_connection(
-                            BleakClientWithServiceCache,
-                            self._ble_device,
-                            self.address,
-                            self._disconnected,
-                            use_services_cache=True,
-                            ble_device_callback=lambda: self._ble_device,
-                        )
-                except BleakNotFoundError:
-                    _LOGGER.error(
-                        "%s: device not found, not in range, or poor RSSI: %s",
-                        self.address,
-                        self.rssi,
-                        exc_info=True,
-                    )
-                    continue
-                except BLEAK_EXCEPTIONS:
-                    _LOGGER.debug(
-                        "%s: communication failed", self.address, exc_info=True
-                    )
-                    continue
-                except Exception:
-                    _LOGGER.debug("%s: unexpected error",
-                                  self.address, exc_info=True)
-                    continue
-
-                if client and client.is_connected:
-                    _LOGGER.debug("%s: Connected; RSSI: %s",
-                                  self.address, self.rssi)
-                    self._client = client
-                    self._select_characteristics(client)
-                    try:
-                        await self._client.start_notify(
-                            self._characteristic_notify,
-                            self._notification_handler,
-                            bluez={"use_start_notify": True},
-                        )
-                    except Exception:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error("%s: starting notifications failed",
-                                      self.address, exc_info=True)
-                        continue
-                else:
-                    continue
-
-                if self._client and self._client.is_connected:
-                    _LOGGER.debug(
-                        "%s: Sending device info request", self.address)
-                    try:
-                        # Any device negotiating the FD50 GATT channel needs the
-                        # same TuyaOS device-info handshake as hc7n0urm/ikphogdj.
-                        device_info_payload = (
-                            b"\x00\xf3"
-                            if (
-                                self.product_id in ("hc7n0urm", "ikphogdj")
-                                or self._uses_fd50_channel
-                            )
-                            else bytes(0)
-                        )
-                        if not await self._send_packet_while_connected(
-                            TuyaBLECode.FUN_SENDER_DEVICE_INFO,
-                            device_info_payload,
-                            0,
-                            True,
-                        ):
-                            self._client = None
-                            _LOGGER.error(
-                                "%s: Sending device info request failed",
-                                self.address,
-                            )
-                            continue
-                    except Exception:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error("%s: Sending device info request failed",
-                                      self.address, exc_info=True)
-                        continue
-                else:
-                    continue
-
-                if self._client and self._client.is_connected:
-                    _LOGGER.debug("%s: Sending pairing request", self.address)
-                    try:
-                        if not await self._send_packet_while_connected(
-                            TuyaBLECode.FUN_SENDER_PAIR,
-                            self._build_pairing_request(),
-                            0,
-                            True,
-                        ):
-                            self._client = None
-                            _LOGGER.error(
-                                "%s: Sending pairing request failed",
-                                self.address,
-                            )
-                            continue
-                    except Exception:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error("%s: Sending pairing request failed",
-                                      self.address, exc_info=True)
-                        continue
-                else:
-                    continue
-
-                break
+            # K01 callers own retries and reselect the adapter on each attempt.
+            # Retain the client on failure so stop() can release the proxy slot.
+            async with global_connect_lock:
+                client = await establish_connection(
+                    BleakClientWithServiceCache,
+                    self._ble_device,
+                    self.address,
+                    self._disconnected,
+                    use_services_cache=True,
+                    ble_device_callback=lambda: self._ble_device,
+                )
+            self._client = client
+            if not client.is_connected:
+                raise BleakNotFoundError()
+            self._select_characteristics(client)
+            await client.start_notify(
+                self._characteristic_notify,
+                self._notification_handler,
+                bluez={"use_start_notify": True},
+            )
+            if not await self._send_packet_while_connected(
+                TuyaBLECode.FUN_SENDER_DEVICE_INFO,
+                b"\x00\xf3" if self._uses_fd50_channel else b"",
+                0,
+                True,
+            ):
+                raise TuyaBLEDeviceError("Device information request failed")
+            if not await self._send_packet_while_connected(
+                TuyaBLECode.FUN_SENDER_PAIR,
+                self._build_pairing_request(),
+                0,
+                True,
+            ):
+                raise TuyaBLEDeviceError("Pairing request failed")
 
         if self._client:
             if self._client.is_connected:
@@ -896,27 +775,6 @@ class TuyaBLEDevice:
         else:
             _LOGGER.error("%s: No client device", self.address)
 
-    async def _reconnect(self) -> None:
-        """Attempt a reconnect"""
-        _LOGGER.debug("%s: Reconnect, ensuring connection", self.address)
-        async with self._seq_num_lock:
-            self._current_seq_num = 1
-        try:
-            if self._expected_disconnect:
-                return
-            await self._ensure_connected()
-            if self._expected_disconnect:
-                return
-            _LOGGER.debug("%s: Reconnect, connection ensured", self.address)
-        except BLEAK_EXCEPTIONS:  # BleakNotFoundError:
-            _LOGGER.debug(
-                "%s: Reconnect, failed to ensure connection - backing off",
-                self.address,
-                exc_info=True,
-            )
-            await asyncio.sleep(BLEAK_BACKOFF_TIME)
-            _LOGGER.debug("%s: Reconnecting again", self.address)
-            asyncio.create_task(self._reconnect())
 
     @staticmethod
     def _calc_crc16(data: bytes) -> int:
@@ -987,8 +845,8 @@ class TuyaBLEDevice:
         while len(raw) % 16 != 0:
             raw += b"\x00"
 
-        cipher = AES.new(key, AES.MODE_CBC, iv)
-        encrypted = security_flag + iv + cipher.encrypt(raw)
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+        encrypted = security_flag + iv + encryptor.update(raw) + encryptor.finalize()
 
         command = []
         packet_num = 0
@@ -1157,7 +1015,7 @@ class TuyaBLEDevice:
         # disabled: product_id ikphogdj doesn't work if this code is enabled
         # (causes a race condition on rare-event concurrent calls).
         try:
-            await self._send_packets_locked(packets)
+            await self._int_send_packets_locked(packets)
         except BleakNotFoundError:
             _LOGGER.error(
                 "%s: device not found, no longer in range, or poor RSSI: %s",
@@ -1174,46 +1032,6 @@ class TuyaBLEDevice:
             )
             raise
 
-    async def _resend_packets(self, packets: list[bytes]) -> None:
-        if self._expected_disconnect:
-            return
-        await self._ensure_connected()
-        if self._expected_disconnect:
-            return
-        await self._int_send_packet_while_connected(packets)
-
-    async def _send_packets_locked(self, packets: list[bytes]) -> None:
-        """Send command to device and read response."""
-        try:
-            await self._int_send_packets_locked(packets)
-        except BleakDBusError as ex:
-            # Disconnect so we can reset state and try again
-            await asyncio.sleep(BLEAK_BACKOFF_TIME)
-            _LOGGER.debug(
-                "%s: RSSI: %s; Backing off %ss; Disconnecting due to error: %s",
-                self.address,
-                self.rssi,
-                BLEAK_BACKOFF_TIME,
-                ex,
-            )
-            if self._is_paired:
-                asyncio.create_task(self._resend_packets(packets))
-            else:
-                asyncio.create_task(self._reconnect())
-            raise BleakError from ex
-        except BleakError as ex:
-            # Disconnect so we can reset state and try again
-            _LOGGER.debug(
-                "%s: RSSI: %s; Disconnecting due to error: %s",
-                self.address,
-                self.rssi,
-                ex,
-            )
-            if self._is_paired:
-                asyncio.create_task(self._resend_packets(packets))
-            else:
-                asyncio.create_task(self._reconnect())
-            raise
 
     async def _int_send_packets_locked(self, packets: list[bytes]) -> None:
         """Execute command and read response."""
@@ -1946,8 +1764,8 @@ class TuyaBLEDevice:
 
         self._clean_input()
 
-        cipher = AES.new(key, AES.MODE_CBC, iv)
-        raw = cipher.decrypt(encrypted)
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        raw = decryptor.update(encrypted) + decryptor.finalize()
 
         seq_num: int
         response_to: int

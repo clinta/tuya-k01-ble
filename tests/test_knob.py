@@ -43,6 +43,22 @@ class KnobTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.db.close)
         self.lock = K01(profile, BLEDevice(profile.address, "TY", None), self.db)
 
+    def test_device_info_cipher_compatibility(self):
+        # Frame produced by 0.1.1 with a synthetic key and fixed IV.
+        self.lock._uses_fd50_channel = True
+        self.lock._login_key = bytes(range(16))
+        code = TuyaBLECode.FUN_SENDER_DEVICE_INFO
+        data = bytes.fromhex("00f3")
+        frame = bytes.fromhex(
+            "00212004101112131415161718191a1b1c1d1e1f002ac6a5ef0ac6842afb01293d9b07ae"
+        )
+        with patch("secrets.token_bytes", return_value=bytes(range(16, 32))):
+            self.assertEqual(self.lock._build_packets(1, code, data), [frame])
+        self.lock._handle_command_or_response = Mock()
+        self.lock._input_buffer = bytearray(frame[3:])
+        self.lock._parse_input()
+        self.lock._handle_command_or_response.assert_called_once_with(1, 0, code, data)
+
     async def test_settings(self):
         self.lock._send_packet = AsyncMock()
         for action, value, frame in [
@@ -158,6 +174,20 @@ class KnobTests(unittest.IsolatedAsyncioTestCase):
         self.lock._send_packet_while_connected = AsyncMock(side_effect=BleakError())
         await self.lock._send_response(TuyaBLECode.FUN_RECEIVE_TIME1_REQ, bytes(15), 42)
         self.assertFalse(self.lock.clock_sent.is_set())
+
+    async def test_failed_handshake_releases_proxy_slot(self):
+        client = AsyncMock(is_connected=True)
+        self.lock._select_characteristics = Mock()
+        self.lock._send_packet_while_connected = AsyncMock(side_effect=BleakError())
+        with patch(
+            "custom_components.k01_ble.tuya_ble.tuya_ble.establish_connection",
+            return_value=client,
+        ) as connect_once:
+            with self.assertRaises(BleakError):
+                await self.lock._ensure_connected()
+            await self.lock.stop()
+        connect_once.assert_awaited_once()
+        client.disconnect.assert_awaited_once()
 
     async def test_initial_connection_retries_with_new_scan(self):
         args = Mock(command="members", verbose=False, value=None)
