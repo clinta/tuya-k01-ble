@@ -17,6 +17,8 @@ from .driver import EVENTS, FIELDS, K01, Profile, status_points
 from .tuya_ble.exceptions import TuyaBLEError
 
 _LOGGER = logging.getLogger(__name__)
+UNLOCK_TIMEOUT = 10
+IDLE_SECONDS = 12
 
 
 class KnobCoordinator(DataUpdateCoordinator):
@@ -31,6 +33,8 @@ class KnobCoordinator(DataUpdateCoordinator):
         )
         self.profile = Profile(entry.data)
         self.mutex = asyncio.Lock()
+        self.idle_lock = None
+        self.cancel_idle = None
         self.events = deque(maxlen=100)
         self.cancel_check = None
 
@@ -54,25 +58,63 @@ class KnobCoordinator(DataUpdateCoordinator):
             except HomeAssistantError as exc:
                 raise UpdateFailed(str(exc)) from exc
 
-    async def execute(self, operation):
+    async def execute(self, operation, *, motor=False):
         async with self.mutex:
             try:
-                reports, result = await self.session(operation)
+                reports, result = await self.session(operation, motor=motor)
             except HomeAssistantError as exc:
                 self.async_set_update_error(exc)
                 raise
             self.async_set_updated_data(reports)
             return result
 
-    async def session(self, operation=None):
+    async def disconnect(self, lock):
+        try:
+            async with asyncio.timeout(10):
+                await lock.stop()
+        except (TimeoutError, BleakError):
+            _LOGGER.warning("K01 disconnect did not complete")
+
+    async def close_idle(self, _now=None):
+        # A timer can already be queued when the next command takes the link.
+        timer = self.cancel_idle
+        async with self.mutex:
+            if self.idle_lock is not None and (
+                _now is None or timer is self.cancel_idle
+            ):
+                lock = self.idle_lock
+                self.idle_lock = None
+                self.cancel_idle()
+                self.cancel_idle = None
+                await self.disconnect(lock)
+
+    async def session(self, operation=None, *, motor=False):
         address = self.profile.address
         for attempt in range(2):
-            device = bluetooth.async_ble_device_from_address(
-                self.hass, address, connectable=True
+            lock = self.idle_lock
+            if lock is not None:
+                self.cancel_idle()
+                self.cancel_idle = self.idle_lock = None
+                if not lock.connected or (operation and not motor):
+                    await self.disconnect(lock)
+                    lock = None
+            fresh = lock is None
+            _LOGGER.debug(
+                "K01 session using %s connection", "new" if fresh else "existing"
             )
-            if device is None:
-                raise HomeAssistantError(
-                    "No connectable Bluetooth adapter sees this lock"
+            if fresh:
+                device = bluetooth.async_ble_device_from_address(
+                    self.hass, address, connectable=True
+                )
+                if device is None:
+                    raise HomeAssistantError(
+                        "No connectable Bluetooth adapter sees this lock"
+                    )
+                lock = K01(
+                    self.profile,
+                    device,
+                    event_callback=self.record,
+                    timezone=dt.DEFAULT_TIME_ZONE,
                 )
             reports = {}
             snapshot = asyncio.Event()
@@ -81,20 +123,15 @@ class KnobCoordinator(DataUpdateCoordinator):
             def report(points, reports=reports, changed=changed, snapshot=snapshot):
                 reports.update(status_points(points))
                 changed.set()
-                if len(reports) == len(FIELDS):
+                if len(reports) == len(FIELDS) or (motor and "unlocked" in reports):
                     snapshot.set()
 
-            lock = K01(
-                self.profile,
-                device,
-                event_callback=self.record,
-                timezone=dt.DEFAULT_TIME_ZONE,
-            )
-            lock.register_callback(report)
+            unregister = lock.register_callback(report)
             operation_started = False
             try:
                 async with asyncio.timeout(40):
-                    await lock.initialize()
+                    if fresh:
+                        await lock.initialize()
                     await lock.update()
                     try:
                         await asyncio.wait_for(snapshot.wait(), 10)
@@ -102,11 +139,21 @@ class KnobCoordinator(DataUpdateCoordinator):
                         if "unlocked" not in reports:
                             raise
                 result = None
+                if lock.log_error:
+                    raise HomeAssistantError("Invalid K01 report. Check lock state")
                 if operation:
                     operation_started = True
                     result = await operation(lock, reports, changed)
-                if lock.log_error:
-                    raise HomeAssistantError("Invalid K01 report. Check lock state")
+                    if lock.log_error:
+                        raise HomeAssistantError("Invalid K01 report. Check lock state")
+                if motor:
+                    # Only fresh reports can authorize a write or confirm its result.
+                    # Preserve unrelated settings when the knob reports them later.
+                    reports = {**(self.data or {}), **reports}
+                    self.cancel_idle = async_call_later(
+                        self.hass, IDLE_SECONDS, self.close_idle
+                    )
+                    self.idle_lock = lock
                 return reports, result
             except (BleakError, TuyaBLEError, TimeoutError, ValueError) as exc:
                 if operation_started:
@@ -120,24 +167,44 @@ class KnobCoordinator(DataUpdateCoordinator):
                         "Home Assistant will retry automatically."
                     ) from exc
             finally:
-                try:
-                    async with asyncio.timeout(10):
-                        await lock.stop()
-                except (TimeoutError, BleakError):
-                    _LOGGER.warning("K01 disconnect did not complete")
+                unregister()
+                if self.idle_lock is not lock:
+                    await self.disconnect(lock)
 
     async def set_value(self, action, value, key, target):
+        deadline = None
+        if action == "unlock":
+            deadline = asyncio.get_running_loop().time() + UNLOCK_TIMEOUT
+        attempted = False
+
         async def write(lock, reports, changed):
+            nonlocal attempted
             if reports.get(key) == target:
                 return
             async with asyncio.timeout(15):
                 changed.clear()
+                if (
+                    deadline is not None
+                    and asyncio.get_running_loop().time() >= deadline
+                ):
+                    raise HomeAssistantError("Unlock expired before sending")
+                attempted = True
                 await lock.command(action, value)
                 while reports.get(key) != target:
                     await changed.wait()
                     changed.clear()
 
-        await self.execute(write)
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self.execute(write, motor=key == "unlocked")
+        except TimeoutError as exc:
+            if attempted:
+                error = HomeAssistantError(
+                    "Unlock unconfirmed. Check lock before retrying"
+                )
+                self.async_set_update_error(error)
+                raise error from exc
+            raise HomeAssistantError("Unlock expired before sending") from exc
         if self.cancel_check:
             self.cancel_check()
             self.cancel_check = None
@@ -154,4 +221,5 @@ class KnobCoordinator(DataUpdateCoordinator):
     async def async_shutdown(self):
         if self.cancel_check:
             self.cancel_check()
+        await self.close_idle()
         await super().async_shutdown()

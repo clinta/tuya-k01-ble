@@ -39,13 +39,16 @@ class FakeKnob:
     }
     writes: ClassVar[list] = []
     active = 0
+    connected = True
 
     def __init__(self, profile, device, **kwargs):
         assert device is proxy
         self.record = kwargs["event_callback"]
 
     def register_callback(self, callback):
+        assert getattr(self, "report", None) is None
         self.report = callback
+        return lambda: setattr(self, "report", None)
 
     async def initialize(self):
         assert FakeKnob.active == 0
@@ -149,11 +152,76 @@ async def main():
 
             services = await async_get_all_descriptions(hass)
             assert "schedule" in services[DOMAIN]
-            await call("lock", "unlock")
-            assert hass.states.get("lock.desk").state == "unlocked"
+            from homeassistant.exceptions import HomeAssistantError
+
+            from custom_components.k01_ble import coordinator
+
+            runtime = entry.runtime_data
+
+            async def motor_only(knob):
+                knob.report([SimpleNamespace(id=47, value=knob.state[47])])
+
+            with (
+                patch.object(FakeKnob, "update", motor_only),
+                patch.object(coordinator, "UNLOCK_TIMEOUT", 1),
+            ):
+                await call("lock", "unlock")
+                assert hass.states.get("lock.desk").state == "unlocked"
+                assert hass.states.get("sensor.desk_battery").state == "99"
+                first = runtime.idle_lock
+                assert first and runtime.cancel_check
+                await call("lock", "lock")
+                assert runtime.idle_lock is first
+                assert hass.states.get("lock.desk").state == "locked"
+                assert FakeKnob.writes == ["unlock", "lock"]
+            first.connected = False
             await call("lock", "lock")
-            assert hass.states.get("lock.desk").state == "locked"
-            assert FakeKnob.writes == ["unlock", "lock"]
+            assert runtime.idle_lock is not first
+            count = lookup.call_count
+            await runtime.async_refresh()
+            assert lookup.call_count == count and FakeKnob.active == 0
+
+            async def expired():
+                try:
+                    await call("lock", "unlock")
+                except HomeAssistantError as exc:
+                    assert "expired before sending" in str(exc), exc
+                else:
+                    raise AssertionError("Expected expiry")
+
+            async def stall(*args):
+                await asyncio.Event().wait()
+
+            with patch.object(coordinator, "UNLOCK_TIMEOUT", 0.05):
+                async with runtime.mutex:
+                    await expired()
+                with patch.object(FakeKnob, "update", stall):
+                    await expired()
+                assert not FakeKnob.active and FakeKnob.writes == ["unlock", "lock"]
+                with patch.object(FakeKnob, "command", side_effect=stall) as write:
+                    try:
+                        await call("lock", "unlock")
+                    except HomeAssistantError as exc:
+                        assert "unconfirmed" in str(exc)
+                    write.assert_awaited_once()
+                assert not FakeKnob.active
+            await runtime.async_refresh()
+
+            with patch.object(coordinator, "IDLE_SECONDS", 0.01):
+                await call("lock", "lock")
+                await asyncio.sleep(0.05)
+                assert not FakeKnob.active
+
+            with patch.object(coordinator, "async_call_later") as later:
+                await call("lock", "unlock")
+                seconds, verify = later.call_args.args[1:]
+                assert seconds == 7
+                count = lookup.call_count
+                FakeKnob.state[47] = False
+                await verify(None)
+                assert lookup.call_count == count and not FakeKnob.active
+                assert hass.states.get("lock.desk").state == "locked"
+
             for entity, service, args, expected in (
                 ("switch.desk_auto_lock", "turn_off", {}, "off"),
                 ("switch.desk_do_not_disturb", "turn_on", {}, "on"),
@@ -193,7 +261,6 @@ async def main():
             await call(DOMAIN, "revoke", member=2, slot=2, confirm=True)
             assert FakeKnob.writes[-1] == ("revoke", 2, 2)
             from bleak.exc import BleakError
-            from homeassistant.exceptions import HomeAssistantError
 
             with patch.object(FakeKnob, "command", side_effect=BleakError()) as write:
                 try:
@@ -206,6 +273,8 @@ async def main():
                 "button", "press", {"entity_id": "button.desk_refresh"}, blocking=True
             )
             assert hass.states.get("lock.desk").state == "locked"
+            await call("lock", "lock")
+            assert FakeKnob.active
             assert await hass.config_entries.async_unload(entry.entry_id)
             assert not FakeKnob.active
             print("HA setup, entities, actions and unload passed")

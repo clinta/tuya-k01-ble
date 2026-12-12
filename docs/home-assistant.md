@@ -138,8 +138,15 @@ the door or change permissions.
 State is the last motor report, not a door contact sensor. Changes made
 outside Home Assistant may be stale until the next refresh. After an
 unlock with auto-lock enabled, the integration schedules a follow-up read.
-A failed command may have reached the knob. Check the physical lock and
-refresh before retrying. Close Smart Life and avoid concurrent CLI sessions
+Lock and Unlock wait for a fresh motor report and can proceed before other
+settings arrive. The integration keeps the connection for up to 12 idle
+seconds after either action so another motor command or the auto-lock check
+can reuse it. Longer auto-lock delays require a new connection.
+
+Unlock expires after 10 seconds, including time queued behind other work.
+An expired request that never reached the write step is discarded. If
+Home Assistant reports an unconfirmed write, the knob may have received
+it. Check the physical lock and refresh before retrying. Close Smart Life and avoid concurrent CLI sessions
 if connections fail. Shorter polling intervals increase battery use.
 
 ### Admin actions

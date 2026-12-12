@@ -42,6 +42,10 @@ class K01(TuyaBLEDevice):
         self.clock_sent = asyncio.Event()
         self.clock_time = None
 
+    @property
+    def connected(self):
+        return bool(self._client and self._client.is_connected and self._is_paired)
+
     async def _send_response(self, code, data, response_to):
         if code not in (
             TuyaBLECode.FUN_RECEIVE_TIME1_REQ,
