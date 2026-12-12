@@ -37,12 +37,18 @@ class KnobCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(minutes=minutes) if minutes else None,
         )
         self.profile = Profile(entry.data)
+        self.firmware = None
         self.mutex = asyncio.Lock()
         self.idle_lock = None
         self.cancel_idle = None
         self.stop_listening = None
         self.events = deque(maxlen=100)
         self.cancel_check = None
+
+    @property
+    def supports_battery(self):
+        # Firmware 1.7 alternates between 0 and 100 on a fresh battery.
+        return self.firmware != "1.7"
 
     def record(self, timestamp, dp, value, source):
         event = {
@@ -173,6 +179,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                         await lock.initialize()
                     if fresh or not partial:
                         await lock.update()
+                        self.firmware = lock.device_version
                         phase = "status report"
                         try:
                             await asyncio.wait_for(snapshot.wait(), 10)

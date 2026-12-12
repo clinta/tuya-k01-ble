@@ -9,6 +9,8 @@ from .entity import KnobEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
+    if not entry.runtime_data.supports_battery:
+        return
     async_add_entities([Battery(entry, "battery_percent", "Battery")])
 
 
@@ -20,4 +22,4 @@ class Battery(KnobEntity, SensorEntity):
 
     @property
     def native_value(self):
-        return self.value
+        return self.value if self.coordinator.supports_battery else None

@@ -18,6 +18,7 @@ class KnobEntity(CoordinatorEntity):
             connections={(CONNECTION_BLUETOOTH, address)},
             manufacturer="Tuya",
             model="K01",
+            sw_version=self.coordinator.firmware,
             name=entry.title,
         )
 

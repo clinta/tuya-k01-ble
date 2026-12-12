@@ -12,6 +12,7 @@ from unittest.mock import patch
 from homeassistant import bootstrap, config_entries, loader
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 DOMAIN = "k01_ble"
 PROFILE = {
@@ -28,6 +29,7 @@ proxy = object()
 
 class FakeKnob:
     log_error = None
+    device_version = "2.0"
     state: ClassVar[dict] = {
         8: 99,
         31: 1,
@@ -415,12 +417,24 @@ async def main():
             hass.config_entries.async_update_entry(
                 entry, data={**entry.data, "product_id": "a0wnqgxs"}
             )
-            with patch.object(FakeKnob, "state", {8: 0, 33: True, 36: 5, 76: False}):
+            with (
+                patch.object(FakeKnob, "state", {8: 0, 33: True, 36: 5, 76: False}),
+                patch.object(FakeKnob, "device_version", "1.7"),
+            ):
                 async with asyncio.timeout(3):
                     await hass.config_entries.async_setup(entry.entry_id)
                     await hass.async_block_till_done()
                     assert hass.states.get("lock.desk").state == "unknown"
-                    assert hass.states.get("sensor.desk_battery").state == "0"
+                    device = dr.async_get(hass).async_get_device_by_identifier(
+                        (DOMAIN, PROFILE["address"]), entry.entry_id
+                    )
+                    assert device.sw_version == "1.7"
+                    # The registry preserves a previously discovered battery
+                    # entity as unavailable. Neither 0 nor 100 should reach it.
+                    assert hass.states.get("sensor.desk_battery").state == "unavailable"
+                    FakeKnob.state[8] = 100
+                    await entry.runtime_data.async_refresh()
+                    assert hass.states.get("sensor.desk_battery").state == "unavailable"
                     assert hass.states.get("select.desk_volume").state == "unknown"
                     assert hass.states.get("switch.desk_auto_lock").state == "on"
                     entry.runtime_data.data["unlocked"] = True
@@ -473,6 +487,16 @@ async def main():
                     await runtime.async_refresh()
                     assert hass.states.get("lock.desk").state == "unknown"
                     assert await hass.config_entries.async_unload(entry.entry_id)
+            # Same product, different firmware. A real zero must still be visible.
+            with patch.object(FakeKnob, "state", {8: 0, 33: True, 36: 5, 76: False}):
+                await hass.config_entries.async_setup(entry.entry_id)
+                await hass.async_block_till_done()
+                assert dr.async_get(hass).async_get(device.id).sw_version == "2.0"
+                assert hass.states.get("sensor.desk_battery").state == "0"
+                with patch.object(FakeKnob, "device_version", "1.7"):
+                    await entry.runtime_data.async_refresh()
+                    assert hass.states.get("sensor.desk_battery").state == "unknown"
+                assert await hass.config_entries.async_unload(entry.entry_id)
             print("HA setup, entities, actions and unload passed")
         await hass.async_stop(force=True)
 

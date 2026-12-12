@@ -135,6 +135,12 @@ selector and **Refresh** button. Normal Home Assistant lock permissions
 apply. Limit access to dashboards, scripts and automations that can unlock
 the door or change permissions.
 
+Firmware 1.7 reported both 0% and 100% with a fresh battery. Home Assistant
+skips the battery sensor for this firmware. An existing entity may appear
+unavailable. Other firmware versions still report the full range, including
+0%. After a firmware update, reload the integration entry to rediscover
+the sensor. The device page shows the version read over Bluetooth.
+
 On the a0wnqgxs variant, a routine refresh may omit motor state and
 volume. Home Assistant shows these as unknown until the knob reports
 them. Firmware 1.7 sent motor changes during an unlock and automatic
