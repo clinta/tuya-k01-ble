@@ -74,7 +74,7 @@ chat. Re-pairing a lock can change its credentials.
    with active connections enabled and a free connection slot. Add the proxy
    to Home Assistant through ESPHome. A scanner that can only forward
    advertisements cannot control this lock.
-2. Use the [HACS custom repository instructions](https://github.com/clinta/tuya-k01-ble#install-with-hacs)
+2. Use the [Home Assistant Marketplace instructions](https://github.com/clinta/tuya-k01-ble#install-from-home-assistant-marketplace)
    or install manually. For manual installation, extract the
    [release asset](https://github.com/clinta/tuya-k01-ble/releases/latest)
    named `k01_ble-<version>.zip` into your Home Assistant configuration

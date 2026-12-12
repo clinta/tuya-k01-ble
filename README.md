@@ -7,21 +7,22 @@ works locally without a phone, Tuya gateway or cloud connection.
 Check the product ID `jy0o3mwz` and category `jtmspro` before installing.
 Other Tuya locks can look identical and use different Bluetooth commands.
 
-## Install with HACS
+## Install from Home Assistant Marketplace
 
-Add this repository as a **custom integration** in the
-[Home Assistant Community Store (HACS)](https://www.hacs.xyz/docs/faq/custom_repositories/).
+In Home Assistant 2026.11 or later, add this
+[custom repository](https://www.home-assistant.io/integrations/marketplace/#custom-repositories)
+directly from GitHub.
 
-1. Open **HACS** in Home Assistant. Select the three dots at the top right,
-   then **Custom repositories**.
-2. Paste `https://github.com/clinta/tuya-k01-ble` into **Repository**,
-   choose **Integration** as the type, and select **Add**.
-3. Search HACS for **Tuya K01 Bluetooth**, open it, select **Download**,
-   and restart Home Assistant when the download finishes.
-4. Go to **Settings → Devices & services → Add integration** and search for
-   **Tuya K01 Bluetooth**. Choose **Enter device credentials from Tuya API
+1. Open **Settings → Marketplace → Add from link**. Connect your GitHub
+   account if prompted.
+2. Paste `https://github.com/clinta/tuya-k01-ble` into **GitHub link**
+   and select **Add**. If asked for a type, choose **Integration**.
+3. Open **Tuya K01 Bluetooth** in Marketplace, select **Install** and
+   confirm. Restart Home Assistant if prompted.
+4. In the setup dialog, choose **Enter device credentials from Tuya API
    Explorer** and follow the [credential guide](docs/home-assistant.md#get-the-credentials-without-a-cli).
-   Repeat this step for each knob.
+   To reopen setup or add another lock, go to **Settings → Devices & services
+   → Add integration** and search for **Tuya K01 Bluetooth**.
 
 Enable Bluetooth in Home Assistant and use a local adapter or an ESPHome
 proxy with active connections enabled. Choose **Refresh** on the device
@@ -30,7 +31,7 @@ page to check the connection. A physical proxy has not yet been tested.
 ## Other setup options
 
 - **[Manual Home Assistant installation](docs/home-assistant.md#install)** —
-  Copy the integration into your configuration directory without HACS.
+  Copy the integration into your configuration directory without Marketplace.
 - **[Linux CLI](docs/cli.md)** — Run `./setup.sh`, then `./knob add` and
   `./knob status`. Existing profiles in `~/.config/bt-doorknob/` still work.
 - **[Find your credentials](docs/home-assistant.md#get-the-credentials-without-a-cli)** —
