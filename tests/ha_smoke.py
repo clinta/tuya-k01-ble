@@ -410,6 +410,28 @@ async def main():
             assert FakeKnob.active
             assert await hass.config_entries.async_unload(entry.entry_id)
             assert not FakeKnob.active
+            # a0wnqgxs sends no resting motor or volume value. An auto-lock
+            # setting is not proof that the motor is locked.
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, "product_id": "a0wnqgxs"}
+            )
+            with patch.object(FakeKnob, "state", {8: 0, 33: True, 36: 5, 76: False}):
+                async with asyncio.timeout(3):
+                    await hass.config_entries.async_setup(entry.entry_id)
+                    await hass.async_block_till_done()
+                    assert hass.states.get("lock.desk").state == "unknown"
+                    assert hass.states.get("sensor.desk_battery").state == "0"
+                    assert hass.states.get("select.desk_volume").state == "unknown"
+                    assert hass.states.get("switch.desk_auto_lock").state == "on"
+                    entry.runtime_data.data["unlocked"] = True
+                    await hass.services.async_call(
+                        "button",
+                        "press",
+                        {"entity_id": "button.desk_refresh"},
+                        blocking=True,
+                    )
+                    assert hass.states.get("lock.desk").state == "unknown"
+                    assert await hass.config_entries.async_unload(entry.entry_id)
             print("HA setup, entities, actions and unload passed")
         await hass.async_stop(force=True)
 

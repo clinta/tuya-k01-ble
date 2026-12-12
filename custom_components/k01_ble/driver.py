@@ -239,8 +239,14 @@ class Profile:
             raise ValueError("Invalid device ID")
         self.status_fields = set(FIELDS.values())
         if data["product_id"] == "a0wnqgxs":
-            # This K01 variant omits reverse_lock (DP 32).
-            self.status_fields.remove("reverse_lock")
+            # Its routine status reply omits motor state and volume, even
+            # though Tuya lists both in the cloud schema.
+            self.status_fields = {
+                "battery_percent",
+                "auto_lock",
+                "delay_seconds",
+                "do_not_disturb",
+            }
         self.address = data["address"].upper()
         if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", self.address):
             raise ValueError("Invalid Bluetooth address")

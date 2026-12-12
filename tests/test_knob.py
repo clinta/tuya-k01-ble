@@ -89,7 +89,7 @@ class KnobTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 "reverse_lock" in profile.status_fields, product != "a0wnqgxs"
             )
-            self.assertIn("unlocked", profile.status_fields)
+            self.assertEqual("unlocked" in profile.status_fields, product != "a0wnqgxs")
             with self.assertRaises(ValueError):
                 Profile({**self.data, "product_id": product, "category": "unknown"})
 

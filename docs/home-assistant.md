@@ -135,6 +135,10 @@ selector and **Refresh** button. Normal Home Assistant lock permissions
 apply. Limit access to dashboards, scripts and automations that can unlock
 the door or change permissions.
 
+On the a0wnqgxs variant, a routine refresh may omit motor state and
+volume. Home Assistant shows these as unknown until the knob reports
+them. Auto-lock is a separate setting and does not establish motor state.
+
 State is the last motor report, not a door contact sensor. Changes made
 outside Home Assistant may be stale until the next refresh. After an
 unlock with auto-lock enabled, the integration schedules a follow-up read.

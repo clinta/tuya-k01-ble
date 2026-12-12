@@ -166,7 +166,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                 if keep_open:
                     # Only fresh reports can authorize a write or confirm its result.
                     # Preserve unrelated settings when the knob reports them later.
-                    reports = {**(self.data or {}), **reports}
+                    if "unlocked" in self.profile.status_fields:
+                        reports = {**(self.data or {}), **reports}
                     self.cancel_idle = async_call_later(
                         self.hass, IDLE_SECONDS, self.close_idle
                     )
