@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 *.json
+!/hacs.json
 *.sqlite3*
 !custom_components/k01_ble/manifest.json
 !custom_components/k01_ble/translations/en.json

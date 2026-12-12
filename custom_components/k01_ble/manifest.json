@@ -1,11 +1,19 @@
 {
   "domain": "k01_ble",
   "name": "Tuya K01 Bluetooth",
-  "codeowners": [],
+  "codeowners": [
+    "@clinta"
+  ],
   "config_flow": true,
-  "dependencies": ["bluetooth_adapters"],
+  "dependencies": [
+    "bluetooth_adapters"
+  ],
+  "documentation": "https://github.com/clinta/tuya-k01-ble/blob/master/docs/home-assistant.md",
   "integration_type": "device",
   "iot_class": "local_polling",
-  "requirements": ["pycryptodome==4.7.0"],
+  "issue_tracker": "https://github.com/clinta/tuya-k01-ble/issues",
+  "requirements": [
+    "pycryptodome==4.7.0"
+  ],
   "version": "0.1.1"
 }
