@@ -1,0 +1,73 @@
+members:
+  name: List fingerprints
+  description: Read member IDs, fingerprint slots and validity flags. Valid fingerprints can still be time restricted.
+  target: &locks
+    entity:
+      domain: lock
+      integration: k01_ble
+access_log:
+  name: Get recent access events
+  description: Return the last 100 reports received since setup. Refresh the lock to collect pending events.
+  target: *locks
+disable:
+  name: Disable member
+  description: Replace the access schedule with an expired window. Keeps fingerprints.
+  target: *locks
+  fields:
+    member: &member
+      name: Member ID
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 100
+          mode: box
+permanent:
+  name: Grant permanent access
+  description: Remove all time restrictions for this member.
+  target: *locks
+  fields:
+    member: *member
+schedule:
+  name: Set access window
+  description: Replace this member's schedule. Use ISO timestamps with explicit UTC offsets.
+  target: *locks
+  fields:
+    member: *member
+    start:
+      name: Start
+      required: true
+      example: "2027-02-10T09:00:00-05:00"
+      selector:
+        text:
+    end:
+      name: End
+      required: true
+      example: "2027-02-10T17:00:00-05:00"
+      selector:
+        text:
+enroll:
+  name: Enroll fingerprint
+  description: Start permanent enrollment for an ordinary member. Be at the reader and scan the same finger six times. Returns the assigned slot.
+  target: *locks
+  fields:
+    member: *member
+revoke:
+  name: Delete fingerprint
+  description: Permanently delete the specified fingerprint after checking its owner.
+  target: *locks
+  fields:
+    member: *member
+    slot:
+      name: Fingerprint slot
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 254
+          mode: box
+    confirm:
+      name: Confirm permanent deletion
+      required: true
+      selector:
+        boolean:

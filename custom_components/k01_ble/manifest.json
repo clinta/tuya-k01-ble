@@ -1,0 +1,11 @@
+{
+  "domain": "k01_ble",
+  "name": "Tuya K01 Bluetooth",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "requirements": ["pycryptodome==4.7.0"],
+  "version": "0.1.1"
+}

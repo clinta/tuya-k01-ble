@@ -1,0 +1,35 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a Tuya K01 Bluetooth lock",
+        "menu_options": {
+          "manual": "Enter device credentials from Tuya API Explorer",
+          "profile": "Import an existing CLI profile"
+        }
+      },
+      "manual": {
+        "title": "Enter the lock's device credentials",
+        "description": "Use the Bluetooth MAC from the lock's Device Information screen. In your linked Tuya project, open API Explorer and run Query Device Details for this lock. Then run Query Properties and copy the value of ble_unlock_check. Only jy0o3mwz / jtmspro is supported. Keep your project Access Secret private. Set polling to 0 for manual refresh only.",
+        "data": {
+          "name": "Lock name",
+          "address": "Bluetooth MAC (AA:BB:CC:DD:EE:FF)",
+          "product_id": "Product ID (product_id)",
+          "category": "Category (category)",
+          "device_id": "Device ID (id)",
+          "uuid": "Device UUID (uuid)",
+          "local_key": "Device local key (local_key)",
+          "ble_unlock_check": "Bluetooth unlock value (ble_unlock_check)",
+          "interval": "Poll interval in minutes"
+        }
+      },
+      "profile": {
+        "title": "Import a K01 profile",
+        "description": "Paste the full profile JSON including ble_unlock_check. Set polling to 0 for manual refresh only.",
+        "data": {"name": "Lock name", "profile": "Private profile JSON", "interval": "Poll interval in minutes"}
+      }
+    },
+    "error": {"invalid_profile": "Check the MAC, product jy0o3mwz, category jtmspro, 16-character device ID, UUID and local key, and base64 ble_unlock_check."},
+    "abort": {"already_configured": "This Bluetooth address is already configured."}
+  }
+}

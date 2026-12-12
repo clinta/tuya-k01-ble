@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(realpath "$0")")
+exec "$root/.venv/bin/python" "$root/knob.py" "$@"
