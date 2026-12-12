@@ -29,6 +29,10 @@ proxy with active connections enabled. Choose **Refresh** on the device
 page to check the connection. Live status reads have been verified with
 both a local Bluetooth adapter and an ESPHome Bluetooth proxy.
 
+To [manage members and name fingerprints](docs/home-assistant.md#manage-members-and-fingerprints),
+open **Settings → Devices & services → Tuya K01 Bluetooth** and select
+**Configure** beside the lock.
+
 ## Other setup options
 
 - **[Manual Home Assistant installation](docs/home-assistant.md#install)** —

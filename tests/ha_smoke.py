@@ -279,7 +279,104 @@ async def main():
                 len((await call(DOMAIN, "access_log", True))["lock.desk"]["events"])
                 == 1
             )
+            options = hass.config_entries.options
+
+            async def menu(step):
+                start = await options.async_init(entry.entry_id)
+                assert start["type"] == "menu", start
+                return await options.async_configure(
+                    start["flow_id"], {"next_step_id": step}
+                )
+
+            async def manage(action):
+                form = await menu("manage")
+                assert form["step_id"] == "manage", form
+                confirm = await options.async_configure(
+                    form["flow_id"], {"slot": "0", "action": action}
+                )
+                assert confirm["step_id"] == "confirm"
+                return confirm["flow_id"]
+
+            with patch.object(FakeKnob, "fingerprints", return_value={}):
+                assert (await menu("manage"))["reason"] == "empty"
+            rename = await manage("rename")
+            done = await options.async_configure(rename, {"name": "Left thumb"})
+            assert done["type"] == "create_entry", done
+            assert entry.options["fingerprints"]["0"] == {
+                "member": 1,
+                "name": "Left thumb",
+            }
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            runtime = entry.runtime_data
+            named = (await call(DOMAIN, "members", True))["lock.desk"]["fingerprints"]
+            assert named[0]["name"] == "Left thumb" and not named[1]["name"]
+            runtime.record(1800000001, 12, 0, "live")
+            assert runtime.events[0]["name"] == "Left thumb"
+            await call(DOMAIN, "rename", member=1, slot=0, name="Right index")
+            assert runtime.events[0]["name"] == "Left thumb"
+            runtime.record(1800000001, 12, 0, "live")
+            assert runtime.events[0]["name"] == "Left thumb"
+            clear = await manage("rename")
+            assert (await options.async_configure(clear, {}))["type"] == "create_entry"
+            assert not entry.options["fingerprints"]
+            await call(DOMAIN, "rename", member=1, slot=0, name="Index")
+            with patch.object(FakeKnob, "fingerprints", return_value={0: (2, True)}):
+                assert not (await call(DOMAIN, "members", True))["lock.desk"][
+                    "fingerprints"
+                ][0]["name"]
+                assert not entry.options["fingerprints"]
+            try:
+                await call(DOMAIN, "rename", member=2, slot=0, name="Wrong")
+            except HomeAssistantError:
+                pass
+            else:
+                raise AssertionError("Wrong owner accepted")
+            assert not entry.options["fingerprints"]
+            await runtime.async_refresh()
+            disabled = await manage("disable")
+            n = len(FakeKnob.writes)
+            refused = await options.async_configure(disabled, {"confirm": False})
+            assert refused["errors"] and len(FakeKnob.writes) == n
+            done = await options.async_configure(disabled, {"confirm": True})
+            assert done["type"] == "create_entry" and FakeKnob.writes[-1][0] == 1
+            window = await manage("schedule")
+            n = len(FakeKnob.writes)
+            rejected = await options.async_configure(
+                window, {"start": "invalid", "end": "2030-02-01", "confirm": True}
+            )
+            assert rejected["errors"] and len(FakeKnob.writes) == n
+            done = await options.async_configure(
+                window,
+                {
+                    "start": "2030-01-01T00:00:00Z",
+                    "end": "2030-01-02T00:00:00Z",
+                    "confirm": True,
+                },
+            )
+            assert done["type"] == "create_entry" and FakeKnob.writes[-1] == (
+                1,
+                1893456000,
+                1893542400,
+            )
+            await call(DOMAIN, "rename", member=1, slot=0, name="Test")
+            delete = await manage("revoke")
+            done = await options.async_configure(delete, {"confirm": True})
+            assert done["type"] == "create_entry" and FakeKnob.writes[-1] == (
+                "revoke",
+                1,
+                0,
+            )
+            assert not entry.options["fingerprints"]
+            add = await menu("enroll")
+            done = await options.async_configure(
+                add["flow_id"], {"member": 2, "name": "Index", "confirm": True}
+            )
+            assert (
+                done["type"] == "create_entry"
+                and entry.options["fingerprints"]["2"]["name"] == "Index"
+            ), done
             await call(DOMAIN, "disable", member=2)
+            assert not entry.options["fingerprints"]
             assert FakeKnob.writes[-1][0] == 2
             await call(DOMAIN, "permanent", member=2)
             assert FakeKnob.writes[-1] == (2, 0x386CD300, 0x72BC9B7F)

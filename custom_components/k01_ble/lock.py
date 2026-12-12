@@ -20,12 +20,57 @@ class KnobLock(KnobEntity, LockEntity):
     async def async_unlock(self, **kwargs):
         await self.coordinator.set_value("unlock", None, self.key, True)
 
+    async def read_slots(self, lock):
+        slots = await lock.fingerprints()
+        self.save_names(
+            {
+                key: label
+                for key, label in self.coordinator.config_entry.options.get(
+                    "fingerprints", {}
+                ).items()
+                if int(key) in slots and slots[int(key)][0] == label["member"]
+            }
+        )
+        return slots
+
+    def save_names(self, names):
+        entry = self.coordinator.config_entry
+        if names != entry.options.get("fingerprints", {}):
+            self.hass.config_entries.async_update_entry(
+                entry, options={**entry.options, "fingerprints": names}
+            )
+
+    def set_name(self, member, slot, name):
+        names = dict(self.coordinator.config_entry.options.get("fingerprints", {}))
+        if name:
+            names[str(slot)] = {"member": member, "name": name}
+        else:
+            names.pop(str(slot), None)
+        self.save_names(names)
+
+    async def async_rename(self, member, slot, name):
+        async def rename(lock, reports, changed):
+            slots = await self.read_slots(lock)
+            if slots.get(slot, (None,))[0] != member:
+                raise ServiceValidationError(
+                    "Fingerprint does not belong to this member"
+                )
+            self.set_name(member, slot, name)
+
+        await self.coordinator.execute(rename)
+
     async def async_members(self):
         async def read(lock, reports, changed):
-            slots = await lock.fingerprints()
+            slots = await self.read_slots(lock)
+            names = self.coordinator.config_entry.options.get("fingerprints", {})
             return {
                 "fingerprints": [
-                    {"member": member, "slot": slot, "valid": valid}
+                    {
+                        "member": member,
+                        "slot": slot,
+                        "valid": valid,
+                        "name": names.get(str(slot), {}).get("name", ""),
+                    }
                     for slot, (member, valid) in sorted(slots.items())
                 ]
             }
@@ -52,11 +97,11 @@ class KnobLock(KnobEntity, LockEntity):
 
     async def set_window(self, member, window):
         async def apply(lock, reports, changed):
-            await lock.schedule(member, *window, await lock.fingerprints())
+            await lock.schedule(member, *window, await self.read_slots(lock))
 
         await self.coordinator.execute(apply)
 
-    async def async_enroll(self, member):
+    async def async_enroll(self, member, name=""):
         def progress(stage, count, result):
             self.hass.bus.async_fire(
                 "k01_ble_enrollment",
@@ -70,8 +115,9 @@ class KnobLock(KnobEntity, LockEntity):
             )
 
         async def enroll(lock, reports, changed):
-            slot = await lock.enroll(member, await lock.fingerprints(), progress)
-            return {"member": member, "slot": slot}
+            slot = await lock.enroll(member, await self.read_slots(lock), progress)
+            self.set_name(member, slot, name)
+            return {"member": member, "slot": slot, "name": name}
 
         return await self.coordinator.execute(enroll)
 
@@ -80,6 +126,7 @@ class KnobLock(KnobEntity, LockEntity):
             raise ServiceValidationError("Confirm permanent fingerprint removal")
 
         async def revoke(lock, reports, changed):
-            await lock.revoke(member, slot, await lock.fingerprints())
+            await lock.revoke(member, slot, await self.read_slots(lock))
+            self.set_name(member, slot, "")
 
         await self.coordinator.execute(revoke)

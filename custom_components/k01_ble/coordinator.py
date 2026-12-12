@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from bleak.exc import BleakError
 from homeassistant.components import bluetooth
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt
@@ -46,9 +46,16 @@ class KnobCoordinator(DataUpdateCoordinator):
             "value": value,
             "source": source,
         }
-        if event not in self.events:
-            self.events.appendleft(event)
-            self.hass.bus.async_fire("k01_ble_access", event)
+        if any(event.items() <= previous.items() for previous in self.events):
+            return
+        # Keep names in the admin log only. Do not publish them on the event bus.
+        label = {}
+        if dp == 12:
+            label = self.config_entry.options.get("fingerprints", {}).get(
+                str(value), {}
+            )
+        self.events.appendleft({**event, **label})
+        self.hass.bus.async_fire("k01_ble_access", event)
 
     async def _async_update_data(self):
         async with self.mutex:
@@ -64,6 +71,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                 reports, result = await self.session(
                     operation, key=key, keep_open=operation is None or key is not None
                 )
+            except ServiceValidationError:
+                raise
             except HomeAssistantError as exc:
                 self.async_set_update_error(exc)
                 raise

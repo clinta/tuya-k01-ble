@@ -26,10 +26,70 @@
       "profile": {
         "title": "Import a K01 profile",
         "description": "Paste the full profile JSON including ble_unlock_check. Set polling to 0 for manual refresh only.",
-        "data": {"name": "Lock name", "profile": "Private profile JSON", "interval": "Poll interval in minutes"}
+        "data": {
+          "name": "Lock name",
+          "profile": "Private profile JSON",
+          "interval": "Poll interval in minutes"
+        }
       }
     },
-    "error": {"invalid_profile": "Check the MAC, product jy0o3mwz, category jtmspro, 16-character device ID, UUID and local key, and base64 ble_unlock_check."},
-    "abort": {"already_configured": "This Bluetooth address is already configured."}
+    "error": {
+      "invalid_profile": "Check the MAC, product jy0o3mwz, category jtmspro, 16-character device ID, UUID and local key, and base64 ble_unlock_check."
+    },
+    "abort": {
+      "already_configured": "This Bluetooth address is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Members and fingerprints",
+        "menu_options": {
+          "manage": "View fingerprints and manage access",
+          "enroll": "Enroll a fingerprint"
+        }
+      },
+      "manage": {
+        "title": "Fingerprints on this lock",
+        "description": "Select a fingerprint and an action. Access windows apply to every fingerprint for that member. The knob cannot report the current schedule.",
+        "data": {
+          "slot": "Fingerprint",
+          "action": "Action"
+        }
+      },
+      "confirm": {
+        "title": "Member {member} · Slot {slot}",
+        "description": "{effect}",
+        "data": {
+          "name": "Fingerprint name",
+          "confirm": "I confirm this change",
+          "start": "Start (ISO timestamp with offset)",
+          "end": "End (ISO timestamp with offset)"
+        }
+      },
+      "enroll": {
+        "title": "Enroll a fingerprint",
+        "description": "Use an existing member ID or an unused ID for a new ordinary member. Enrollment can grant permanent access. After submitting, wait for the reader, then touch and lift the same finger six times. Keep this dialog open until it finishes.",
+        "data": {
+          "member": "Member ID",
+          "name": "Fingerprint name, e.g. Sam — left thumb",
+          "confirm": "I understand this can grant permanent access"
+        }
+      }
+    },
+    "error": {
+      "long_name": "Use 64 characters or fewer.",
+      "confirm": "Confirm the access change to continue.",
+      "window": "Enter increasing whole-second timestamps with UTC offsets and a future end."
+    },
+    "abort": {
+      "empty": "No fingerprints found. Choose Enroll a fingerprint to add one.",
+      "read_failed": "Could not read fingerprints. Check the Bluetooth connection and try again.",
+      "unconfirmed": "The change could not be confirmed. Read the fingerprint list and verify access before retrying."
+    },
+    "create_entry": {
+      "enrolled": "Enrolled slot {slot} for member {member}.",
+      "default": "The change was confirmed."
+    }
   }
 }

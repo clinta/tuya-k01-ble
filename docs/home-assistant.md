@@ -152,6 +152,33 @@ Home Assistant reports an unconfirmed write, the knob may have received
 it. Check the physical lock and refresh before retrying. Close Smart Life and avoid concurrent CLI sessions
 if connections fail. Shorter polling intervals increase battery use.
 
+### Manage members and fingerprints
+
+As an administrator, go to **Settings → Devices & services → Tuya K01
+Bluetooth**, find the entry for your knob and choose **Configure** (gear).
+The device page has the everyday controls. Access management lives on the
+integration entry.
+
+- **View fingerprints and manage access** reads the knob. Select a slot and
+  choose **Rename fingerprint** to label it, for example `Sam — left thumb`.
+  Clear the field to remove a label.
+- **Enroll a fingerprint** lets you enter a name and a member number (1–100).
+  Use an unused number for a new ordinary member or the same number to add
+  another finger for an existing member. Check the list first. Enrollment
+  can grant permanent access. Submit, wait for the reader, then touch and
+  lift the same finger six times. The knob assigns the slot.
+- **Disable member**, **Grant permanent access** and **Set access window**
+  affect every fingerprint belonging to that member. Disabling replaces
+  the previous window. Permanent access removes any schedule. The knob
+  does not expose the current window or a reliable enabled flag.
+- **Delete fingerprint** permanently removes only the selected slot.
+
+Home Assistant stores names per integration entry, slot and member. It does
+not read Smart Life or CLI labels. A successful list sync drops names for
+missing slots and changed owners. If a different finger replaces the same
+slot for the same member outside Home Assistant between reads, check the
+label manually. Only the knob holds fingerprint templates.
+
 ### Admin actions
 
 In **Developer tools → Actions**, target the individual lock entity.
@@ -160,12 +187,13 @@ transferred to Home Assistant.
 
 | Action | Input and effect |
 | --- | --- |
-| `k01_ble.members` | Returns fingerprint slots, member IDs and validity flags. A valid slot can still be time restricted. |
+| `k01_ble.members` | Returns fingerprint slots, local names, member IDs and validity flags. A valid slot can still be time restricted. |
 | `k01_ble.access_log` | Returns up to 100 recent reports received in memory since setup. Refresh first to collect pending records. |
 | `k01_ble.disable` | Sets an expired window for the entire member, retaining fingerprints. |
 | `k01_ble.permanent` | Grants unrestricted access to that member. |
 | `k01_ble.schedule` | Replaces the member's window. Supply whole seconds and UTC offsets with a future end. |
-| `k01_ble.enroll` | Starts permanent enrollment for an ordinary member. Touch and lift the same finger six times when prompted by the reader. Returns the slot. |
+| `k01_ble.enroll` | Starts permanent enrollment for an ordinary member with an optional `name`. Touch and lift the same finger six times when prompted by the reader. Returns the slot. |
+| `k01_ble.rename` | Set the local `name` for a verified `member` and `slot`. Use an empty string to clear it. |
 | `k01_ble.revoke` | Permanently deletes a fingerprint. Requires matching member and slot, plus `confirm: true`. |
 
 Enrollment can grant permanent access. Check membership after any interrupted
@@ -194,7 +222,7 @@ response_variable: knob_members
 Actions that return data require a response variable in scripts.
 The event bus receives `k01_ble_enrollment` progress and `k01_ble_access`
 reports with address, time, event, value and source. Fingerprint values
-are slots. Pending records can be old and may be consumed by another
+are slots. The admin access log includes the local name and member known when a report arrived. A delayed report can predate that assignment. Names are omitted from the event bus. Pending records can be old and may be consumed by another
 client. Do not treat these as real-time presence triggers or a complete
 audit log. Home Assistant may retain events in recorder history.
 

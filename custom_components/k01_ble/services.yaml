@@ -1,6 +1,6 @@
 members:
   name: List fingerprints
-  description: Read member IDs, fingerprint slots and validity flags. Valid fingerprints can still be time restricted.
+  description: Read member IDs, fingerprint names, slots and validity flags. Valid fingerprints can still be time restricted.
   target: &locks
     entity:
       domain: lock
@@ -52,13 +52,18 @@ enroll:
   target: *locks
   fields:
     member: *member
+    name: &name
+      name: Fingerprint name
+      description: Local to this lock in Home Assistant.
+      selector:
+        text:
 revoke:
   name: Delete fingerprint
   description: Permanently delete the specified fingerprint after checking its owner.
   target: *locks
   fields:
     member: *member
-    slot:
+    slot: &slot
       name: Fingerprint slot
       required: true
       selector:
@@ -71,3 +76,13 @@ revoke:
       required: true
       selector:
         boolean:
+rename:
+  name: Rename fingerprint
+  description: Save a local name for this member and slot. Use an empty string to clear it.
+  target: *locks
+  fields:
+    member: *member
+    slot: *slot
+    name:
+      <<: *name
+      required: true
