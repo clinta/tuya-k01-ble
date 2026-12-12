@@ -13,7 +13,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt
 
 from . import DOMAIN
-from .driver import EVENTS, FIELDS, K01, Profile, status_points
+from .driver import EVENTS, K01, Profile, status_points
 from .tuya_ble.exceptions import TuyaBLEError
 
 _LOGGER = logging.getLogger(__name__)
@@ -134,7 +134,7 @@ class KnobCoordinator(DataUpdateCoordinator):
             def report(points, reports=reports, changed=changed, snapshot=snapshot):
                 reports.update(status_points(points))
                 changed.set()
-                if len(reports) == len(FIELDS) or (
+                if self.profile.status_fields <= reports.keys() or (
                     key in reports and "unlocked" in reports
                 ):
                     snapshot.set()

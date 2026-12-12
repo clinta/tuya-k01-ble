@@ -1,7 +1,7 @@
 # Tuya K01 Bluetooth for Home Assistant
 
 This custom integration creates a native lock device for each Tuya K01
-(`jy0o3mwz`, category `jtmspro`). It runs inside Home Assistant Core and
+(`jy0o3mwz`, `a0wnqgxs` or `cckgvpnn`, category `jtmspro`). It runs inside Home Assistant Core and
 uses the Bluetooth integration. No separate container, phone, running CLI,
 Tuya gateway or cloud connection is needed for control.
 
@@ -57,7 +57,7 @@ If your project already lists the lock, skip to **Find the device values**.
 | Home Assistant field | Source | Expected format |
 | --- | --- | --- |
 | Bluetooth MAC | Device Information → MAC | Six hex pairs like `AA:BB:CC:DD:EE:FF` |
-| Product ID | Device Details → `product_id` | `jy0o3mwz` |
+| Product ID | Device Details → `product_id` | `jy0o3mwz`, `a0wnqgxs` or `cckgvpnn` |
 | Category | Device Details → `category` | `jtmspro` |
 | Device ID | Device Details → `id` | 16 characters, same as the Virtual ID |
 | Device UUID | Device Details → `uuid` | 16 characters |

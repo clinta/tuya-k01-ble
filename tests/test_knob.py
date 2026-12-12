@@ -83,6 +83,16 @@ class KnobTests(unittest.IsolatedAsyncioTestCase):
             self.lock._parse_datapoints_v4(bytes.fromhex(frame))
             self.assertEqual(self.lock.datapoints[dp].value, value)
 
+    def test_k01_variants(self):
+        for product in ("jy0o3mwz", "a0wnqgxs", "cckgvpnn"):
+            profile = Profile({**self.data, "product_id": product})
+            self.assertEqual(
+                "reverse_lock" in profile.status_fields, product != "a0wnqgxs"
+            )
+            self.assertIn("unlocked", profile.status_fields)
+            with self.assertRaises(ValueError):
+                Profile({**self.data, "product_id": product, "category": "unknown"})
+
     def test_bad_profile(self):
         for field in ("address", "local_key", "product_id", "ble_unlock_check"):
             with self.subTest(field=field), self.assertRaises(ValueError):

@@ -4,7 +4,7 @@ Control Tuya K01 fingerprint door knobs over Bluetooth from **Home Assistant**
 or a **Linux command line**. Once you have the device credentials, the lock
 works locally without a phone, Tuya gateway or cloud connection.
 
-Check the product ID `jy0o3mwz` and category `jtmspro` before installing.
+Check the product ID `jy0o3mwz`, `a0wnqgxs` or `cckgvpnn` and category `jtmspro` before installing.
 Other Tuya locks can look identical and use different Bluetooth commands.
 
 ## Install from Home Assistant Marketplace

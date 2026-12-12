@@ -17,7 +17,6 @@ from bleak.exc import BleakError
 
 from custom_components.k01_ble.driver import (
     EVENTS,
-    FIELDS,
     K01,
     PERMANENT,
     VOLUME,
@@ -179,7 +178,7 @@ async def connect(args, address, profile, db):
             reports[key] = value
             if expected == (key, value):
                 confirmed.set()
-        if len(reports) == len(FIELDS):
+        if profile.status_fields <= reports.keys():
             snapshot.set()
         if args.command == "watch" and reports != previous:
             print(json.dumps(reports), flush=True)
@@ -276,7 +275,7 @@ async def connect(args, address, profile, db):
             try:
                 await asyncio.wait_for(snapshot.wait(), 10)
             except TimeoutError:
-                missing = sorted(set(FIELDS.values()) - reports.keys())
+                missing = sorted(profile.status_fields - reports.keys())
                 print("Missing reports: " + ", ".join(missing), file=sys.stderr)
             await asyncio.sleep(0.4)
         elif expected:

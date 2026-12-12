@@ -230,10 +230,17 @@ class K01(TuyaBLEDevice):
 
 class Profile:
     def __init__(self, data):
-        if data["product_id"] != "jy0o3mwz" or data["category"] != "jtmspro":
-            raise ValueError("Unsupported product. This driver requires K01 jy0o3mwz.")
+        if (
+            data["product_id"] not in {"jy0o3mwz", "a0wnqgxs", "cckgvpnn"}
+            or data["category"] != "jtmspro"
+        ):
+            raise ValueError("Unsupported K01 product or category.")
         if not re.fullmatch(r"[A-Za-z0-9]{16}", data["device_id"]):
             raise ValueError("Invalid device ID")
+        self.status_fields = set(FIELDS.values())
+        if data["product_id"] == "a0wnqgxs":
+            # This K01 variant omits reverse_lock (DP 32).
+            self.status_fields.remove("reverse_lock")
         self.address = data["address"].upper()
         if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", self.address):
             raise ValueError("Invalid Bluetooth address")
