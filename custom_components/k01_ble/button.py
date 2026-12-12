@@ -15,4 +15,4 @@ class Refresh(KnobEntity, ButtonEntity):
         return True
 
     async def async_press(self):
-        await self.coordinator.async_refresh()
+        await self.coordinator.execute()

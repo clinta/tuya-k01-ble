@@ -222,10 +222,46 @@ async def main():
                 assert lookup.call_count == count and not FakeKnob.active
                 assert hass.states.get("lock.desk").state == "locked"
 
+            # A queued Unlock must use the link that just confirmed Mute.
+            muted = asyncio.Event()
+            release = asyncio.Event()
+            original = FakeKnob.command
+
+            async def slow_mute(knob, action, value):
+                if action == "volume":
+                    muted.set()
+                    await release.wait()
+                await original(knob, action, value)
+
+            await hass.services.async_call(
+                "button", "press", {"entity_id": "button.desk_refresh"}, blocking=True
+            )
+            warm = runtime.idle_lock
+            assert warm
+            count = lookup.call_count
+            with patch.object(FakeKnob, "command", slow_mute):
+                async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+                    tasks.create_task(
+                        hass.services.async_call(
+                            "select",
+                            "select_option",
+                            {"entity_id": "select.desk_volume", "option": "mute"},
+                            blocking=True,
+                        )
+                    )
+                    await muted.wait()
+                    tasks.create_task(call("lock", "unlock"))
+                    await asyncio.sleep(0)
+                    release.set()
+            assert FakeKnob.writes[-2:] == ["volume", "unlock"]
+            assert runtime.idle_lock is warm and lookup.call_count == count
+            assert hass.states.get("select.desk_volume").state == "mute"
+            await call("lock", "lock")
+
             for entity, service, args, expected in (
                 ("switch.desk_auto_lock", "turn_off", {}, "off"),
                 ("switch.desk_do_not_disturb", "turn_on", {}, "on"),
-                ("select.desk_volume", "select_option", {"option": "mute"}, "mute"),
+                ("select.desk_volume", "select_option", {"option": "normal"}, "normal"),
                 ("number.desk_auto_lock_delay", "set_value", {"value": 10}, "10"),
             ):
                 await hass.services.async_call(

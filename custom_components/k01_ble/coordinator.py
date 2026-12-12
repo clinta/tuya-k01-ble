@@ -58,10 +58,12 @@ class KnobCoordinator(DataUpdateCoordinator):
             except HomeAssistantError as exc:
                 raise UpdateFailed(str(exc)) from exc
 
-    async def execute(self, operation, *, motor=False):
+    async def execute(self, operation=None, *, key=None):
         async with self.mutex:
             try:
-                reports, result = await self.session(operation, motor=motor)
+                reports, result = await self.session(
+                    operation, key=key, keep_open=operation is None or key is not None
+                )
             except HomeAssistantError as exc:
                 self.async_set_update_error(exc)
                 raise
@@ -88,14 +90,14 @@ class KnobCoordinator(DataUpdateCoordinator):
                 self.cancel_idle = None
                 await self.disconnect(lock)
 
-    async def session(self, operation=None, *, motor=False):
+    async def session(self, operation=None, *, key=None, keep_open=False):
         address = self.profile.address
         for attempt in range(2):
             lock = self.idle_lock
             if lock is not None:
                 self.cancel_idle()
                 self.cancel_idle = self.idle_lock = None
-                if not lock.connected or (operation and not motor):
+                if not lock.connected or (operation and key is None):
                     await self.disconnect(lock)
                     lock = None
             fresh = lock is None
@@ -123,16 +125,21 @@ class KnobCoordinator(DataUpdateCoordinator):
             def report(points, reports=reports, changed=changed, snapshot=snapshot):
                 reports.update(status_points(points))
                 changed.set()
-                if len(reports) == len(FIELDS) or (motor and "unlocked" in reports):
+                if len(reports) == len(FIELDS) or (
+                    key in reports and "unlocked" in reports
+                ):
                     snapshot.set()
 
             unregister = lock.register_callback(report)
             operation_started = False
+            started = asyncio.get_running_loop().time()
+            phase = "Bluetooth setup and status request"
             try:
                 async with asyncio.timeout(40):
                     if fresh:
                         await lock.initialize()
                     await lock.update()
+                    phase = "status report"
                     try:
                         await asyncio.wait_for(snapshot.wait(), 10)
                     except TimeoutError:
@@ -142,11 +149,12 @@ class KnobCoordinator(DataUpdateCoordinator):
                 if lock.log_error:
                     raise HomeAssistantError("Invalid K01 report. Check lock state")
                 if operation:
+                    phase = "operation and confirmation"
                     operation_started = True
                     result = await operation(lock, reports, changed)
                     if lock.log_error:
                         raise HomeAssistantError("Invalid K01 report. Check lock state")
-                if motor:
+                if keep_open:
                     # Only fresh reports can authorize a write or confirm its result.
                     # Preserve unrelated settings when the knob reports them later.
                     reports = {**(self.data or {}), **reports}
@@ -155,6 +163,14 @@ class KnobCoordinator(DataUpdateCoordinator):
                     )
                     self.idle_lock = lock
                 return reports, result
+            except asyncio.CancelledError:
+                _LOGGER.info(
+                    "K01 cancelled during %s after %.2fs on %s connection",
+                    phase,
+                    asyncio.get_running_loop().time() - started,
+                    "new" if fresh else "reused",
+                )
+                raise
             except (BleakError, TuyaBLEError, TimeoutError, ValueError) as exc:
                 if operation_started:
                     raise HomeAssistantError(
@@ -196,7 +212,7 @@ class KnobCoordinator(DataUpdateCoordinator):
 
         try:
             async with asyncio.timeout_at(deadline):
-                await self.execute(write, motor=key == "unlocked")
+                await self.execute(write, key=key)
         except TimeoutError as exc:
             if attempted:
                 error = HomeAssistantError(
