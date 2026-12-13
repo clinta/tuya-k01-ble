@@ -206,8 +206,6 @@ class TuyaBLEDataPoints:
             await self._owner._send_datapoints([dp_id])
 
 
-global_connect_lock = asyncio.Lock()
-
 # Battery locks that sleep most of the time and only advertise briefly when
 # woken. Connecting to them on a blind retry loop almost never lines up with
 # the short window in which they accept a connection, so for these products
@@ -699,7 +697,6 @@ class TuyaBLEDevice:
 
     async def _ensure_connected(self) -> None:
         """Ensure connection to device is established."""
-        global global_connect_lock
         if self._expected_disconnect:
             return
         if (
@@ -728,17 +725,16 @@ class TuyaBLEDevice:
             await asyncio.sleep(0.01)
             if self._client and self._client.is_connected and self._is_paired:
                 return
-            # K01 callers own retries and reselect the adapter on each attempt.
-            # Retain the client on failure so stop() can release the proxy slot.
-            async with global_connect_lock:
-                client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    self._ble_device,
-                    self.address,
-                    self._disconnected,
-                    use_services_cache=True,
-                    ble_device_callback=lambda: self._ble_device,
-                )
+            # Serialize this device only. Home Assistant allocates proxy slots
+            # independently, and another knob may be retrying for many seconds.
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                self._ble_device,
+                self.address,
+                self._disconnected,
+                use_services_cache=True,
+                ble_device_callback=lambda: self._ble_device,
+            )
             self._client = client
             if not client.is_connected:
                 raise BleakNotFoundError()

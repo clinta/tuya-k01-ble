@@ -151,22 +151,37 @@ A Lock command on an already locked knob may produce no motor report.
 Check the physical lock if Home Assistant cannot confirm the command.
 Auto-lock is a separate setting and does not establish motor state.
 
-State is the last motor report, not a door contact sensor. Changes made
-outside Home Assistant may be stale until the next refresh. After an
-unlock with auto-lock enabled, the integration schedules a follow-up read.
-Lock and Unlock wait for a fresh motor report and can proceed before other
-settings arrive. The integration keeps the connection for up to 12 idle
+Some knobs occasionally acknowledge a status request and report only
+battery. A refresh displays the fields received and marks missing values
+unknown. An empty reply produces a separate status error. Lock state comes
+from the motor report. Use a door contact sensor to check whether the door
+is closed.
+
+Once authenticated, a command waits up to 1.5 seconds for the requested
+field before proceeding. The knob must report the target value for the
+command to succeed. Changes made outside Home Assistant may be stale until
+the next refresh. After an unlock with auto-lock enabled, the integration
+schedules a follow-up read. The integration keeps the connection for up to 12 idle
 seconds after Lock, Unlock, a settings change or a manual **Refresh**.
 If connections are slow, press **Refresh**, wait for it to finish, then
 press **Unlock** within 12 seconds to use the authenticated connection.
 The automatic relock check can also reuse the connection and releases it
 when finished. Longer auto-lock delays require a new connection.
 
-Unlock expires after 10 seconds, including time queued behind other work.
-An expired request that never reached the write step is discarded. If
-Home Assistant reports an unconfirmed write, the knob may have received
-it. Check the physical lock and refresh before retrying. Close Smart Life and avoid concurrent CLI sessions
-if connections fail. Shorter polling intervals increase battery use.
+Unlock and disabling auto-lock expire after 10 seconds, including time
+queued behind other work. Duplicate commands in progress are rejected.
+Different knobs can connect independently. If a request expires before
+the write, it is discarded. An unconfirmed write may have reached the
+knob. Check the physical lock and refresh before retrying.
+
+When enabling auto-lock, the integration makes up to two attempts, each
+limited to 30 seconds, with a two-second pause. If neither confirms the
+setting, Home Assistant raises a persistent notification. Check the knob
+and turn auto-lock on again. A confirmed enable clears that alert. The
+integration never retries a sent unlock or disable command.
+
+Close Smart Life and avoid concurrent CLI sessions if connections fail.
+Shorter polling intervals increase battery use.
 
 ### Manage members and fingerprints
 

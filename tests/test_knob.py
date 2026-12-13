@@ -199,6 +199,32 @@ class KnobTests(unittest.IsolatedAsyncioTestCase):
         connect_once.assert_awaited_once()
         client.disconnect.assert_awaited_once()
 
+    async def test_slow_proxy_does_not_block_other_knobs(self):
+        profile = Profile({**self.data, "address": "00:11:22:33:44:66"})
+        other = K01(profile, BLEDevice(profile.address, "TY", None), self.db)
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def connect_proxy(_, device, *args, **kwargs):
+            if device.address == self.lock.address:
+                waiting.set()
+                await release.wait()
+            raise BleakError("End simulated connection")
+
+        with patch(
+            "custom_components.k01_ble.tuya_ble.tuya_ble.establish_connection",
+            side_effect=connect_proxy,
+        ):
+            slow = asyncio.create_task(self.lock._ensure_connected())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                with self.assertRaises(BleakError):
+                    await asyncio.wait_for(other._ensure_connected(), 1)
+            finally:
+                release.set()
+                with self.assertRaises(BleakError):
+                    await slow
+
     async def test_initial_connection_retries_with_new_scan(self):
         args = Mock(command="members", verbose=False, value=None)
         first = AsyncMock(log_error=None)

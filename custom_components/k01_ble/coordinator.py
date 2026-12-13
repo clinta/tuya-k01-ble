@@ -6,7 +6,7 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from bleak.exc import BleakError
-from homeassistant.components import bluetooth
+from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -20,6 +20,10 @@ _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
+STATUS_TIMEOUT = 10
+PRE_WRITE_WAIT = 1.5
+RESTORE_TIMEOUT = 30
+RESTORE_BACKOFF = 2
 
 
 class MotorUnconfirmed(HomeAssistantError):
@@ -39,6 +43,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.profile = Profile(entry.data)
         self.firmware = None
         self.mutex = asyncio.Lock()
+        self.pending = set()
         self.idle_lock = None
         self.cancel_idle = None
         self.stop_listening = None
@@ -110,12 +115,13 @@ class KnobCoordinator(DataUpdateCoordinator):
         return lock
 
     def idle_report(self, points):
-        # V1.7 only sends DP 47 when the motor changes, including while idle.
-        motor = dict(status_points(points)).get("unlocked")
-        if motor is None:
+        # Settings can arrive after command confirmation. The motor can also
+        # change while idle, e.g. when the knob relocks on its own.
+        updates = dict(status_points(points))
+        if not updates:
             return
-        self.async_set_updated_data({**self.data, "unlocked": motor})
-        if not motor and self.cancel_check:
+        self.async_set_updated_data({**self.data, **updates})
+        if updates.get("unlocked") is False and self.cancel_check:
             self.cancel_check()
             self.cancel_check = None
 
@@ -164,9 +170,7 @@ class KnobCoordinator(DataUpdateCoordinator):
             def report(points, reports=reports, changed=changed, snapshot=snapshot):
                 reports.update(status_points(points))
                 changed.set()
-                if self.profile.status_fields <= reports.keys() or (
-                    key in reports and "unlocked" in reports
-                ):
+                if self.profile.status_fields <= reports.keys() or key in reports:
                     snapshot.set()
 
             unregister = lock.register_callback(report)
@@ -180,26 +184,44 @@ class KnobCoordinator(DataUpdateCoordinator):
                     if fresh or not partial:
                         await lock.update()
                         self.firmware = lock.device_version
-                        phase = "status report"
-                        try:
-                            await asyncio.wait_for(snapshot.wait(), 10)
-                        except TimeoutError:
-                            if "unlocked" not in reports:
-                                raise
+                phase = "status report"
+                if fresh or not partial:
+                    # After an authenticated status ACK, some knobs send only
+                    # battery until a write or motor transition. A pre-read is
+                    # useful for skipping no-ops, but isn't write confirmation.
+                    wait = PRE_WRITE_WAIT if key is not None else STATUS_TIMEOUT
+                    try:
+                        await asyncio.wait_for(snapshot.wait(), wait)
+                    except TimeoutError:
+                        if key is None and not reports:
+                            raise HomeAssistantError(
+                                "K01 acknowledged the status request but returned "
+                                "no usable status. Refresh to try again."
+                            ) from None
+                        _LOGGER.debug(
+                            "%s: incomplete K01 status, received %s",
+                            self.config_entry.title,
+                            sorted(reports),
+                        )
                 result = None
                 if lock.log_error:
                     raise HomeAssistantError("Invalid K01 report. Check lock state")
                 if operation:
+                    if not lock.connected:
+                        raise BleakError("K01 disconnected before the operation")
                     phase = "operation and confirmation"
                     operation_started = True
                     result = await operation(lock, reports, changed)
                     if lock.log_error:
                         raise HomeAssistantError("Invalid K01 report. Check lock state")
                 if keep_open:
-                    # Only fresh reports can authorize a write or confirm its result.
-                    # Preserve unrelated settings when the knob reports them later.
-                    if not partial or not fresh:
-                        reports = {**(self.data or {}), **reports}
+                    # A refresh replaces the snapshot, including missing fields.
+                    # Writes may defer unrelated settings until the idle period.
+                    if key is not None:
+                        prior = dict(self.data or {})
+                        if fresh or key == "auto_lock":
+                            prior.pop("unlocked", None)
+                        reports = {**prior, **reports}
                     self.cancel_idle = async_call_later(
                         self.hass, IDLE_SECONDS, self.close_idle
                     )
@@ -221,20 +243,59 @@ class KnobCoordinator(DataUpdateCoordinator):
                 if attempt:
                     raise HomeAssistantError(
                         f"K01 Bluetooth setup failed ({type(exc).__name__}). "
-                        "Close Smart Life and check adapter or proxy range. "
-                        "Home Assistant will retry automatically."
+                        "Close Smart Life and check adapter or proxy range."
                     ) from exc
             finally:
                 unregister()
-                if partial and self.idle_lock is lock:
+                if self.idle_lock is lock:
                     self.stop_listening = lock.register_callback(self.idle_report)
                 if self.idle_lock is not lock:
                     await self.disconnect(lock)
 
     async def set_value(self, action, value, key, target):
+        request = (key, target)
+        if request in self.pending:
+            raise ServiceValidationError("This K01 command is already in progress")
         deadline = None
-        if action == "unlock":
+        if action == "unlock" or (action == "auto-lock" and not target):
+            if (key, not target) in self.pending:
+                raise ServiceValidationError("A K01 locking command is in progress")
             deadline = asyncio.get_running_loop().time() + UNLOCK_TIMEOUT
+        self.pending.add(request)
+        try:
+            if action != "auto-lock" or not target:
+                return await self._write_value(action, value, key, target, deadline)
+
+            # Enabling auto-lock is idempotent. Retry only this operation,
+            # checking a new connection for confirmation before another write.
+            notification_id = f"{DOMAIN}_auto_lock_{self.config_entry.entry_id}"
+            for attempt in range(2):
+                try:
+                    async with asyncio.timeout(RESTORE_TIMEOUT):
+                        await self._write_value(action, value, key, target, deadline)
+                except (HomeAssistantError, TimeoutError) as exc:
+                    if not attempt:
+                        await asyncio.sleep(RESTORE_BACKOFF)
+                        continue
+                    message = (
+                        f"Could not confirm auto-lock on {self.config_entry.title}. "
+                        "The door may remain unlocked. Check the knob and re-enable "
+                        "auto-lock."
+                    )
+                    persistent_notification.async_create(
+                        self.hass,
+                        message,
+                        "K01 auto-lock needs attention",
+                        notification_id,
+                    )
+                    raise HomeAssistantError(message) from exc
+                persistent_notification.async_dismiss(self.hass, notification_id)
+                return
+        finally:
+            self.pending.remove(request)
+
+    async def _write_value(self, action, value, key, target, deadline):
+        description = "Unlock" if action == "unlock" else "Disabling auto-lock"
         attempted = False
 
         async def write(lock, reports, changed):
@@ -242,8 +303,13 @@ class KnobCoordinator(DataUpdateCoordinator):
             if reports.get(key) == target:
                 return
             changed.clear()
-            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-                raise HomeAssistantError("Unlock expired before sending")
+            if deadline is not None:
+                if (key, not target) in self.pending:
+                    raise ServiceValidationError(
+                        f"{description} superseded before sending"
+                    )
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise HomeAssistantError(f"{description} expired before sending")
             attempted = True
             sent = False
             try:
@@ -254,14 +320,9 @@ class KnobCoordinator(DataUpdateCoordinator):
                         await changed.wait()
                         changed.clear()
             except TimeoutError as exc:
-                if (
-                    sent
-                    and key == "unlocked"
-                    and key not in self.profile.status_fields
-                    and lock.connected
-                ):
+                if sent and key == "unlocked" and lock.connected:
                     self.async_set_updated_data(
-                        {**self.data, **reports, "unlocked": None}
+                        {**(self.data or {}), **reports, "unlocked": None}
                     )
                     raise MotorUnconfirmed(
                         "No motor report from this K01. Check the physical lock."
@@ -274,11 +335,11 @@ class KnobCoordinator(DataUpdateCoordinator):
         except TimeoutError as exc:
             if attempted:
                 error = HomeAssistantError(
-                    "Unlock unconfirmed. Check lock before retrying"
+                    f"{description} unconfirmed. Check lock before retrying"
                 )
                 self.async_set_update_error(error)
                 raise error from exc
-            raise HomeAssistantError("Unlock expired before sending") from exc
+            raise HomeAssistantError(f"{description} expired before sending") from exc
         if self.cancel_check:
             self.cancel_check()
             self.cancel_check = None

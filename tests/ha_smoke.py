@@ -260,6 +260,140 @@ async def main():
             assert hass.states.get("select.desk_volume").state == "mute"
             await call("lock", "lock")
 
+            # The knob can acknowledge status and then send only DP 8. The
+            # motor and auto-lock state must not survive a battery-only refresh.
+            async def battery_only(knob):
+                knob.report([SimpleNamespace(id=8, value=77)])
+
+            async def just_confirm(knob, action, value):
+                assert (action, value) == ("auto-lock", "on")
+                knob.report([SimpleNamespace(id=33, value=True)])
+
+            with (
+                patch.object(coordinator, "STATUS_TIMEOUT", 0.02),
+                patch.object(coordinator, "PRE_WRITE_WAIT", 0.02),
+                patch.object(FakeKnob, "update", battery_only),
+                patch.object(
+                    FakeKnob, "command", autospec=True, side_effect=just_confirm
+                ) as command,
+            ):
+                await runtime.execute()
+                assert hass.states.get("lock.desk").state == "unknown"
+                assert hass.states.get("switch.desk_auto_lock").state == "unknown"
+                assert hass.states.get("sensor.desk_battery").state == "77"
+                await hass.services.async_call(
+                    "switch",
+                    "turn_on",
+                    {"entity_id": "switch.desk_auto_lock"},
+                    blocking=True,
+                )
+                command.assert_awaited_once()
+                assert hass.states.get("switch.desk_auto_lock").state == "on"
+                assert hass.states.get("lock.desk").state == "unknown"
+                runtime.idle_lock.report([SimpleNamespace(id=47, value=False)])
+                assert hass.states.get("lock.desk").state == "locked"
+
+            # A missing motor pre-read must not block a direct Unlock. Only
+            # the subsequent motor report confirms it, never a cached value.
+            async def confirm_motor(knob, action, value):
+                assert action == "unlock"
+                knob.report([SimpleNamespace(id=47, value=True)])
+
+            with (
+                patch.object(coordinator, "PRE_WRITE_WAIT", 0.01),
+                patch.object(FakeKnob, "update", battery_only),
+                patch.object(FakeKnob, "command", confirm_motor),
+            ):
+                await call("lock", "unlock")
+                assert hass.states.get("lock.desk").state == "unlocked"
+                runtime.idle_lock.report([SimpleNamespace(id=47, value=False)])
+                assert not runtime.cancel_check
+
+            with (
+                patch.object(coordinator, "STATUS_TIMEOUT", 0.02),
+                patch.object(FakeKnob, "update", return_value=None),
+            ):
+                try:
+                    await runtime.execute()
+                except HomeAssistantError as exc:
+                    assert "no usable status" in str(exc)
+                else:
+                    raise AssertionError("Empty status accepted")
+            await runtime.async_refresh()
+
+            # Auto-lock restore can retry. Each attempt must receive its own
+            # confirmation, even when HA previously showed auto-lock enabled.
+            from homeassistant.components import persistent_notification
+
+            with (
+                patch.object(coordinator, "PRE_WRITE_WAIT", 0.01),
+                patch.object(coordinator, "WRITE_TIMEOUT", 0.02),
+                patch.object(coordinator, "RESTORE_BACKOFF", 0),
+                patch.object(FakeKnob, "update", battery_only),
+                patch.object(FakeKnob, "command", return_value=None) as command,
+                patch.object(persistent_notification, "async_create") as notify,
+                patch.object(persistent_notification, "async_dismiss") as dismiss,
+            ):
+                try:
+                    await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                except HomeAssistantError as exc:
+                    assert "Could not confirm auto-lock" in str(exc)
+                else:
+                    raise AssertionError("Accepted missing auto-lock confirmation")
+                assert command.await_count == 2
+                notify.assert_called_once()
+                dismiss.assert_not_called()
+                command.reset_mock()
+
+                # The first write went through but confirmation was lost.
+                async def read_back(knob):
+                    if command.await_count:
+                        knob.report([SimpleNamespace(id=33, value=True)])
+                    else:
+                        await battery_only(knob)
+
+                with patch.object(FakeKnob, "update", read_back):
+                    await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                command.assert_awaited_once()
+                assert dismiss.call_args.args[-1] == notify.call_args.args[-1]
+                assert runtime.data["auto_lock"] is True
+            await runtime.async_refresh()
+
+            # A burst of taps cannot queue more writes. An explicit restore
+            # supersedes an unsent disable, and a stale disable expires too.
+            disable = ("auto-lock", "off", "auto_lock", False)
+            enable = ("auto-lock", "on", "auto_lock", True)
+            with patch.object(FakeKnob, "command") as command:
+                async with runtime.mutex:
+                    pending = asyncio.create_task(runtime.set_value(*disable))
+                    await asyncio.sleep(0)
+                    try:
+                        async with asyncio.timeout(0.2):
+                            await runtime.set_value(*disable)
+                    except HomeAssistantError as exc:
+                        assert "already in progress" in str(exc)
+                    else:
+                        raise AssertionError("Duplicate disable accepted")
+                    restore = asyncio.create_task(runtime.set_value(*enable))
+                    await asyncio.sleep(0)
+                try:
+                    await pending
+                except HomeAssistantError as exc:
+                    assert "superseded" in str(exc)
+                else:
+                    raise AssertionError("Disable not superseded")
+                await restore
+                with patch.object(coordinator, "UNLOCK_TIMEOUT", 0.02):
+                    async with runtime.mutex:
+                        try:
+                            await runtime.set_value(*disable)
+                        except HomeAssistantError as exc:
+                            assert "expired before sending" in str(exc)
+                        else:
+                            raise AssertionError("Stale disable accepted")
+                assert not runtime.pending
+                command.assert_not_awaited()
+
             for entity, service, args, expected in (
                 ("switch.desk_auto_lock", "turn_off", {}, "off"),
                 ("switch.desk_do_not_disturb", "turn_on", {}, "on"),
