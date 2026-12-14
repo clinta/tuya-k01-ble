@@ -157,9 +157,11 @@ unknown. An empty reply produces a separate status error. Lock state comes
 from the motor report. Use a door contact sensor to check whether the door
 is closed.
 
-Once authenticated, a command waits up to 1.5 seconds for the requested
-field before proceeding. The knob must report the target value for the
-command to succeed. Changes made outside Home Assistant may be stale until
+After the knob acknowledges a status request, a command waits up to
+400 milliseconds for the requested field. On an open connection that
+already reported the opposite lock or auto-lock state, the integration
+skips the extra status request. A write still needs a matching report
+from the knob. Changes made outside Home Assistant may be stale until
 the next refresh. After an unlock with auto-lock enabled, the integration
 schedules a follow-up read. The integration keeps the connection for up to 12 idle
 seconds after Lock, Unlock, a settings change or a manual **Refresh**.
@@ -171,7 +173,7 @@ when finished. Longer auto-lock delays require a new connection.
 Unlock and disabling auto-lock expire after 10 seconds, including time
 queued behind other work. Duplicate commands in progress are rejected.
 Different knobs can connect independently. For Unlock and disabling
-auto-lock, each Bluetooth connection attempt has a three-second limit.
+auto-lock, each Bluetooth connection attempt has a 3.25-second limit.
 Home Assistant ranks the available adapters and proxies again on retry.
 It may choose the same proxy. The ten-second deadline still covers the
 queue, connection attempts, authentication, and command confirmation.
@@ -276,8 +278,9 @@ Tested with Home Assistant Core 2026.12 on Python 3.14. We verified
 Marketplace installation, manual setup with Tuya API Explorer credentials
 and live K01 status reads using a local adapter and an ESPHome Bluetooth
 proxy. A manual refresh can take tens of seconds if a connection retries.
-Home Assistant control and member actions were tested with a simulated
-lock. Live writes from Home Assistant remain unverified.
+Live Home Assistant tests through ESPHome proxies covered unlocking,
+manual and automatic relocking, and turning auto-lock off and back on.
+Member actions were tested with a simulated lock.
 
 To run the Core smoke test, use an isolated environment with Home Assistant,
 its Bluetooth and USB manifest dependencies and aiohasupervisor.

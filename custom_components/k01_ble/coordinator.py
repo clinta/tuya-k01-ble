@@ -19,11 +19,13 @@ from .tuya_ble.exceptions import TuyaBLEError
 
 _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
-CONNECT_ATTEMPT_TIMEOUT = 3
+# Allow three useful attempts with the connector's 250 ms retry delay.
+# At 3 s a fourth connection started with only 250 ms left to finish.
+CONNECT_ATTEMPT_TIMEOUT = 3.25
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
 STATUS_TIMEOUT = 10
-PRE_WRITE_WAIT = 1.5
+PRE_WRITE_WAIT = 0.4
 RESTORE_TIMEOUT = 30
 RESTORE_BACKOFF = 2
 
@@ -57,6 +59,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.mutex = asyncio.Lock()
         self.pending = set()
         self.idle_lock = None
+        self.link_reports = {}
         self.cancel_idle = None
         self.stop_listening = None
         self.events = deque(maxlen=100)
@@ -94,13 +97,13 @@ class KnobCoordinator(DataUpdateCoordinator):
             except HomeAssistantError as exc:
                 raise UpdateFailed(str(exc)) from exc
 
-    async def execute(self, operation=None, *, key=None, access=False):
+    async def execute(self, operation=None, *, request=None, access=False):
         async with self.mutex:
             try:
                 reports, result = await self.session(
                     operation,
-                    key=key,
-                    keep_open=operation is None or key is not None,
+                    request=request,
+                    keep_open=operation is None or request is not None,
                     access=access,
                 )
             except (ServiceValidationError, MotorUnconfirmed):
@@ -138,6 +141,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         updates = dict(status_points(points))
         if not updates:
             return
+        self.link_reports.update(updates)
         self.async_set_updated_data({**self.data, **updates})
         if updates.get("unlocked") is False and self.cancel_check:
             self.cancel_check()
@@ -151,8 +155,11 @@ class KnobCoordinator(DataUpdateCoordinator):
             if lock := self.take_idle():
                 await self.disconnect(lock)
 
-    async def session(self, operation=None, *, key=None, keep_open=False, access=False):
+    async def session(
+        self, operation=None, *, request=None, keep_open=False, access=False
+    ):
         address = self.profile.address
+        key, target = request or (None, None)
         partial = "unlocked" not in self.profile.status_fields
         for attempt in range(2):
             lock = self.take_idle()
@@ -165,9 +172,12 @@ class KnobCoordinator(DataUpdateCoordinator):
                 lock = None
             fresh = lock is None
             _LOGGER.debug(
-                "K01 session using %s connection", "new" if fresh else "existing"
+                "%s: K01 session using %s connection",
+                self.config_entry.title,
+                "new" if fresh else "existing",
             )
             if fresh:
+                self.link_reports.clear()
                 device = bluetooth.async_ble_device_from_address(
                     self.hass, address, connectable=True
                 )
@@ -183,6 +193,15 @@ class KnobCoordinator(DataUpdateCoordinator):
                 )
                 if access:
                     lock.client_class = AccessClient
+            # Repeated status requests often return battery alone. On a live
+            # link an opposite motor/auto-lock report makes a pre-read redundant.
+            # The new command still needs its own matching report.
+            changing = (
+                key in ("unlocked", "auto_lock")
+                and key in self.link_reports
+                and self.link_reports[key] != target
+            )
+            read_status = fresh or (not partial and not changing)
             reports = {}
             snapshot = asyncio.Event()
             changed = asyncio.Event()
@@ -201,11 +220,11 @@ class KnobCoordinator(DataUpdateCoordinator):
                 async with asyncio.timeout(40):
                     if fresh:
                         await lock.initialize()
-                    if fresh or not partial:
+                    if read_status:
                         await lock.update()
                         self.firmware = lock.device_version
                 phase = "status report"
-                if fresh or not partial:
+                if read_status:
                     # After an authenticated status ACK, some knobs send only
                     # battery until a write or motor transition. A pre-read is
                     # useful for skipping no-ops, but isn't write confirmation.
@@ -235,6 +254,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                     if lock.log_error:
                         raise HomeAssistantError("Invalid K01 report. Check lock state")
                 if keep_open:
+                    self.link_reports = reports.copy()
                     # A refresh replaces the snapshot, including missing fields.
                     # Writes may defer unrelated settings until the idle period.
                     if key is not None:
@@ -352,7 +372,9 @@ class KnobCoordinator(DataUpdateCoordinator):
 
         try:
             async with asyncio.timeout_at(deadline):
-                await self.execute(write, key=key, access=deadline is not None)
+                await self.execute(
+                    write, request=(key, target), access=deadline is not None
+                )
         except (Exception, asyncio.CancelledError) as exc:
             if deadline is None or isinstance(exc, MotorUnconfirmed):
                 raise

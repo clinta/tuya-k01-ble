@@ -194,6 +194,40 @@ async def main():
             async def motor_only(knob):
                 knob.report([SimpleNamespace(id=47, value=knob.state[47])])
 
+            # A command confirmation and an idle motor report can each
+            # eliminate the next pre-read, but neither confirms a new write.
+            async def report_command(knob, action, value):
+                assert action in ("lock", "unlock", "auto-lock")
+                dp, result = (
+                    (33, value == "on")
+                    if action == "auto-lock"
+                    else (47, action == "unlock")
+                )
+                knob.report([SimpleNamespace(id=dp, value=result)])
+
+            await runtime.execute()
+            with (
+                patch.object(
+                    FakeKnob,
+                    "update",
+                    side_effect=AssertionError("Redundant status read"),
+                ),
+                patch.object(
+                    FakeKnob, "command", autospec=True, side_effect=report_command
+                ) as sent,
+            ):
+                await call("lock", "unlock")
+                await call("lock", "lock")
+                runtime.idle_lock.report([SimpleNamespace(id=33, value=True)])
+                await runtime.set_value("auto-lock", "off", "auto_lock", False)
+                await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                assert sent.await_count == 4 and runtime.data["auto_lock"] is True
+            # A same-state request still checks the knob before skipping.
+            with patch.object(FakeKnob, "command") as no_op:
+                await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                no_op.assert_not_awaited()
+            await runtime.close_idle()
+
             with (
                 patch.object(FakeKnob, "update", motor_only),
                 patch.object(coordinator, "UNLOCK_TIMEOUT", 1),
