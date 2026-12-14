@@ -160,6 +160,37 @@ async def main():
 
             runtime = entry.runtime_data
 
+            # Exercise the real retry loop. A stalled GATT connect must give
+            # HA another opportunity to choose a proxy before the deadline.
+            import bleak_retry_connector as connector
+            from bleak.backends.device import BLEDevice
+
+            device = BLEDevice(PROFILE["address"], "Desk", {})
+            attempts = []
+
+            async def connect(client, **kwargs):
+                attempts.append(client)
+                if len(attempts) == 1:
+                    await asyncio.Event().wait()
+
+            with (
+                patch.object(coordinator, "CONNECT_ATTEMPT_TIMEOUT", 0.02),
+                patch.object(connector, "get_connected_devices", return_value=[]),
+                patch.object(connector, "wait_for_disconnect", return_value=None),
+                patch.object(coordinator.AccessClient, "__init__", return_value=None),
+                patch.object(
+                    coordinator.BleakClientWithServiceCache, "connect", connect
+                ),
+            ):
+                async with asyncio.timeout(1):
+                    client = await connector.establish_connection(
+                        coordinator.AccessClient,
+                        device,
+                        "Desk",
+                        use_services_cache=False,
+                    )
+                assert attempts == [client, client]
+
             async def motor_only(knob):
                 knob.report([SimpleNamespace(id=47, value=knob.state[47])])
 
@@ -393,6 +424,87 @@ async def main():
                             raise AssertionError("Stale disable accepted")
                 assert not runtime.pending
                 command.assert_not_awaited()
+
+            # A failure before the write must leave the switch available
+            # without an extra recovery connection. Retry immediately.
+            await runtime.close_idle()
+            count = lookup.call_count
+            with (
+                patch.object(coordinator, "UNLOCK_TIMEOUT", 0.03),
+                patch.object(FakeKnob, "update", stall),
+                patch.object(FakeKnob, "command") as command,
+            ):
+                try:
+                    async with asyncio.timeout(0.3):
+                        await runtime.set_value(*disable)
+                except HomeAssistantError as exc:
+                    assert "expired before sending" in str(exc)
+                else:
+                    raise AssertionError("Accepted stalled disable")
+                command.assert_not_awaited()
+                assert lookup.call_count == count + 1
+            with patch.object(
+                bluetooth, "async_ble_device_from_address", return_value=None
+            ):
+                try:
+                    await runtime.set_value(*disable)
+                except HomeAssistantError as exc:
+                    assert "No connectable" in str(exc)
+                else:
+                    raise AssertionError("Accepted missing proxy")
+            assert not runtime.pending and not FakeKnob.active
+            assert hass.states.get("switch.desk_auto_lock").state == "on"
+            await runtime.set_value(*disable)
+            assert runtime.idle_lock.client_class is coordinator.AccessClient
+            assert runtime.data["auto_lock"] is False
+            await runtime.set_value(*enable)
+
+            # A disable that reached the knob but lost its reply needs a
+            # confirmed restore, even after the access deadline expired.
+            commands = []
+
+            async def lost_ack(knob, action, value):
+                commands.append(value)
+                if value == "off":
+                    knob.state[33] = False
+                    await stall()
+                await original(knob, action, value)
+
+            with (
+                patch.object(coordinator, "UNLOCK_TIMEOUT", 0.03),
+                patch.object(FakeKnob, "command", lost_ack),
+            ):
+                try:
+                    await runtime.set_value(*disable)
+                except HomeAssistantError as exc:
+                    assert "unconfirmed" in str(exc)
+                else:
+                    raise AssertionError("Accepted unconfirmed disable")
+            assert commands == ["off", "on"]
+            assert not runtime.pending and runtime.data["auto_lock"] is True
+            assert hass.states.get("switch.desk_auto_lock").state == "on"
+
+            # If recovery also times out, never leave the cached "on" visible.
+            commands.clear()
+            with (
+                patch.object(coordinator, "UNLOCK_TIMEOUT", 0.03),
+                patch.object(coordinator, "RESTORE_TIMEOUT", 0.03),
+                patch.object(coordinator, "RESTORE_BACKOFF", 0),
+                patch.object(FakeKnob, "command", lost_ack),
+                patch.object(FakeKnob, "update", return_value=None),
+                patch.object(coordinator, "PRE_WRITE_WAIT", 0.01),
+                patch.object(persistent_notification, "async_create") as notify,
+            ):
+                try:
+                    await runtime.set_value(*disable)
+                except HomeAssistantError as exc:
+                    assert "Could not confirm auto-lock" in str(exc)
+                else:
+                    raise AssertionError("Accepted an unconfirmed recovery")
+                notify.assert_called_once()
+            assert not runtime.pending and commands == ["off", "on", "on"]
+            assert hass.states.get("switch.desk_auto_lock").state == "unknown"
+            await runtime.async_refresh()
 
             for entity, service, args, expected in (
                 ("switch.desk_auto_lock", "turn_off", {}, "off"),

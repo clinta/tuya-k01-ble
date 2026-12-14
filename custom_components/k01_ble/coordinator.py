@@ -6,6 +6,7 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache
 from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
@@ -18,12 +19,23 @@ from .tuya_ble.exceptions import TuyaBLEError
 
 _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
+CONNECT_ATTEMPT_TIMEOUT = 3
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
 STATUS_TIMEOUT = 10
 PRE_WRITE_WAIT = 1.5
 RESTORE_TIMEOUT = 30
 RESTORE_BACKOFF = 2
+
+
+class AccessClient(BleakClientWithServiceCache):
+    """Leave time for the retry connector to reselect a proxy before expiry."""
+
+    async def connect(self, **kwargs):
+        # Bound only the GATT connection. HA records a failed path on
+        # cancellation and scores the available paths again on each retry.
+        async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT):
+            await super().connect(**kwargs)
 
 
 class MotorUnconfirmed(HomeAssistantError):
@@ -82,16 +94,22 @@ class KnobCoordinator(DataUpdateCoordinator):
             except HomeAssistantError as exc:
                 raise UpdateFailed(str(exc)) from exc
 
-    async def execute(self, operation=None, *, key=None):
+    async def execute(self, operation=None, *, key=None, access=False):
         async with self.mutex:
             try:
                 reports, result = await self.session(
-                    operation, key=key, keep_open=operation is None or key is not None
+                    operation,
+                    key=key,
+                    keep_open=operation is None or key is not None,
+                    access=access,
                 )
             except (ServiceValidationError, MotorUnconfirmed):
                 raise
             except HomeAssistantError as exc:
-                self.async_set_update_error(exc)
+                # For access requests the writer knows whether the command
+                # could have changed state. Keep unsent requests retryable.
+                if not access:
+                    self.async_set_update_error(exc)
                 raise
             self.async_set_updated_data(reports)
             return result
@@ -133,7 +151,7 @@ class KnobCoordinator(DataUpdateCoordinator):
             if lock := self.take_idle():
                 await self.disconnect(lock)
 
-    async def session(self, operation=None, *, key=None, keep_open=False):
+    async def session(self, operation=None, *, key=None, keep_open=False, access=False):
         address = self.profile.address
         partial = "unlocked" not in self.profile.status_fields
         for attempt in range(2):
@@ -163,6 +181,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                     event_callback=self.record,
                     timezone=dt.DEFAULT_TIME_ZONE,
                 )
+                if access:
+                    lock.client_class = AccessClient
             reports = {}
             snapshot = asyncio.Event()
             changed = asyncio.Event()
@@ -229,7 +249,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                 return reports, result
             except asyncio.CancelledError:
                 _LOGGER.info(
-                    "K01 cancelled during %s after %.2fs on %s connection",
+                    "%s: K01 cancelled during %s after %.2fs on %s connection",
+                    self.config_entry.title,
                     phase,
                     asyncio.get_running_loop().time() - started,
                     "new" if fresh else "reused",
@@ -331,15 +352,36 @@ class KnobCoordinator(DataUpdateCoordinator):
 
         try:
             async with asyncio.timeout_at(deadline):
-                await self.execute(write, key=key)
-        except TimeoutError as exc:
-            if attempted:
-                error = HomeAssistantError(
-                    f"{description} unconfirmed. Check lock before retrying"
+                await self.execute(write, key=key, access=deadline is not None)
+        except (Exception, asyncio.CancelledError) as exc:
+            if deadline is None or isinstance(exc, MotorUnconfirmed):
+                raise
+            if not attempted:
+                _LOGGER.info("%s: %s not sent", self.config_entry.title, description)
+                if isinstance(exc, TimeoutError):
+                    raise HomeAssistantError(
+                        f"{description} expired before sending"
+                    ) from exc
+                raise
+            # A lost acknowledgement can leave the door in passage mode.
+            # Recover only after a possible write, outside the expired deadline
+            # and the session mutex. Never replay an unlock or a disable.
+            if action == "auto-lock":
+                self.async_set_updated_data(
+                    {**(self.data or {}), "auto_lock": None, "unlocked": None}
                 )
-                self.async_set_update_error(error)
+                if (key, True) not in self.pending:
+                    await self.set_value("auto-lock", "on", key, True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise HomeAssistantError(
+                    "Disabling auto-lock was unconfirmed. Check auto-lock before retrying."
+                ) from exc
+            error = HomeAssistantError("Unlock unconfirmed. Check lock before retrying")
+            self.async_set_update_error(error)
+            if isinstance(exc, TimeoutError):
                 raise error from exc
-            raise HomeAssistantError(f"{description} expired before sending") from exc
+            raise
         if self.cancel_check:
             self.cancel_check()
             self.cancel_check = None

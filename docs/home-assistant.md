@@ -170,9 +170,22 @@ when finished. Longer auto-lock delays require a new connection.
 
 Unlock and disabling auto-lock expire after 10 seconds, including time
 queued behind other work. Duplicate commands in progress are rejected.
-Different knobs can connect independently. If a request expires before
-the write, it is discarded. An unconfirmed write may have reached the
-knob. Check the physical lock and refresh before retrying.
+Different knobs can connect independently. For Unlock and disabling
+auto-lock, each Bluetooth connection attempt has a three-second limit.
+Home Assistant ranks the available adapters and proxies again on retry.
+It may choose the same proxy. The ten-second deadline still covers the
+queue, connection attempts, authentication, and command confirmation.
+
+If a request expires before the write, it is discarded. You can retry
+immediately. An unconfirmed Unlock may have reached the knob. Check the
+physical lock and refresh before retrying.
+
+If disabling auto-lock may have reached the knob but cannot be confirmed,
+the integration tries to turn auto-lock back on and reports the failed
+disable. A failure before the write skips that recovery. In temporary
+access scripts, let a failed `switch.turn_off` stop the script. After a
+successful disable, the script must still turn auto-lock back on when
+access ends.
 
 When enabling auto-lock, the integration makes up to two attempts, each
 limited to 30 seconds, with a two-second pause. If neither confirms the

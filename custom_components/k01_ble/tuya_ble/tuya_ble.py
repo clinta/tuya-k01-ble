@@ -230,6 +230,8 @@ ON_DEMAND_REPLY_SECONDS = 6.0
 
 
 class TuyaBLEDevice:
+    client_class = BleakClientWithServiceCache
+
     def __init__(
         self,
         device_manager: AbstaractTuyaBLEDeviceManager,
@@ -728,7 +730,7 @@ class TuyaBLEDevice:
             # Serialize this device only. Home Assistant allocates proxy slots
             # independently, and another knob may be retrying for many seconds.
             client = await establish_connection(
-                BleakClientWithServiceCache,
+                self.client_class,
                 self._ble_device,
                 self.address,
                 self._disconnected,
