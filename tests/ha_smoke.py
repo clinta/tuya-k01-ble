@@ -231,12 +231,68 @@ async def main():
             async def stall(*args):
                 await asyncio.Event().wait()
 
+            # A stalled Refresh must yield to an access request without
+            # publishing stale state or starting a second simultaneous session.
+            entered = asyncio.Event()
+            update = FakeKnob.update
+
+            async def slow_first(knob):
+                if not entered.is_set():
+                    entered.set()
+                    await stall()
+                await update(knob)
+
+            for refresh in (runtime.execute, runtime.async_refresh):
+                entered.clear()
+                prior = lookup.call_count
+                with (
+                    patch.object(coordinator, "UNLOCK_TIMEOUT", 1),
+                    patch.object(coordinator, "REFRESH_GRACE", 0.03),
+                    patch.object(FakeKnob, "update", slow_first),
+                ):
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(refresh())
+                        await entered.wait()
+                        await call("lock", "unlock")
+                assert runtime.data["unlocked"] and runtime.last_update_success
+                assert lookup.call_count == prior + 2
+                await call("lock", "lock")
+                await runtime.close_idle()
+            assert FakeKnob.writes == ["unlock", "lock"] * 3
+            FakeKnob.writes.clear()
+
+            # If the write fails before sending, resume the read and get
+            # actual status instead of claiming success with the old value.
+            entered.clear()
+            old = runtime.data
+            with (
+                patch.object(coordinator, "REFRESH_GRACE", 0.03),
+                patch.object(FakeKnob, "update", slow_first),
+                patch.object(
+                    bluetooth,
+                    "async_ble_device_from_address",
+                    side_effect=[proxy, None, proxy],
+                ) as reconnect,
+            ):
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(runtime.execute())
+                    await entered.wait()
+                    try:
+                        await call("lock", "unlock")
+                    except HomeAssistantError as exc:
+                        assert "No connectable" in str(exc)
+                    else:
+                        raise AssertionError("Missing proxy accepted")
+            assert reconnect.call_count == 3 and runtime.data is not old
+            assert not runtime.data["unlocked"] and not FakeKnob.writes
+            await runtime.close_idle()
+
             with patch.object(coordinator, "UNLOCK_TIMEOUT", 0.05):
                 async with runtime.mutex:
                     await expired()
                 with patch.object(FakeKnob, "update", stall):
                     await expired()
-                assert not FakeKnob.active and FakeKnob.writes == ["unlock", "lock"]
+                assert not FakeKnob.active and not FakeKnob.writes
                 with patch.object(FakeKnob, "command", side_effect=stall) as write:
                     try:
                         await call("lock", "unlock")
@@ -478,7 +534,7 @@ async def main():
             for routes, expected in (
                 ([weak], coordinator.WeakSignalAccessClient),
                 (
-                    [weak, route("second", -95, False)],
+                    [weak, route("second", -66, False)],
                     coordinator.WeakSignalAccessClient,
                 ),
                 ([weak, route("second", -95)], coordinator.MultiProxyAccessClient),
@@ -488,6 +544,9 @@ async def main():
                 await call("lock", "unlock")
                 assert runtime.idle_lock.client_class is expected
                 await call("lock", "lock")
+            await runtime.close_idle()
+            await runtime.execute()
+            assert runtime.idle_lock.client_class is coordinator.ProxyClient
             paths.return_value = []
 
             # A disable that reached the knob but lost its reply needs a

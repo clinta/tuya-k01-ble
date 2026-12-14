@@ -23,6 +23,7 @@ async def main():
     from custom_components.k01_ble.coordinator import (
         AccessClient,
         MultiProxyAccessClient,
+        ProxyClient,
         WeakSignalAccessClient,
     )
 
@@ -44,21 +45,33 @@ async def main():
 
         async def connect(self, *args, **kwargs):
             attempts.append(self.source)
-            if len(attempts) == 1:
+            if len(attempts) < len(expected):
                 await asyncio.Event().wait()
             self.is_connected = True
 
-    for client_class in (AccessClient, WeakSignalAccessClient, MultiProxyAccessClient):
-        for alternate in ("free", "busy", "absent"):
+    for client_class in (
+        AccessClient,
+        WeakSignalAccessClient,
+        MultiProxyAccessClient,
+        ProxyClient,
+    ):
+        for alternate, expected in (
+            ("free", ["primary", "fallback"]),
+            ("busy", ["primary", "primary"]),
+            ("absent", ["primary", "primary"]),
+            ("third", ["primary", "fallback", "third"]),
+        ):
             manager = Manager()
             set_manager(manager)
             attempts = []
             paths = []
             scanners = {}
-            for source, signal in (("primary", -82), ("fallback", -92)):
+            for source, signal in (("primary", -82), ("fallback", -92), ("third", -96)):
+                if source == "third" and alternate != "third":
+                    continue
                 if source == "fallback" and alternate == "absent":
                     continue
-                available = source == "primary" or alternate == "free"
+                available = source == "primary" or alternate != "busy"
                 scanner = BaseHaScanner(
                     source,
                     source,
@@ -83,12 +96,9 @@ async def main():
                         use_services_cache=False,
                     )
             assert client.is_connected
-            assert attempts == [
-                "primary",
-                "fallback" if alternate == "free" else "primary",
-            ], attempts
+            assert attempts == expected, attempts
             assert all(s.connections_in_progress() == 0 for s in scanners.values())
-    print("HA proxy retries passed with a free, busy and absent alternate")
+    print("HA proxy retries passed with free, busy, absent and third proxies")
 
 
 if __name__ == "__main__":

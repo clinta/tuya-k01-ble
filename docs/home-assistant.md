@@ -179,10 +179,17 @@ proxies can connect, the integration allows 4.9 seconds per attempt so
 each proxy has time to connect. With fewer free proxies and a weak signal,
 the limit is 7 seconds. The estimate uses existing Bluetooth advertisements.
 It adds no polling. Home Assistant ranks the adapters and proxies again
-on retry. If another proxy can connect, the integration skips the one
-that just failed for that attempt. It can still retry a single proxy.
+on retry. Connection attempts try each free proxy before repeating one.
 The ten-second deadline covers the queue, connection attempts,
 authentication, and confirmation.
+
+When at least two proxies are available, a status refresh allows up to
+eight seconds per connection attempt. If a lock, unlock or auto-lock
+command arrives during a refresh, the refresh has half a second to
+finish before it yields to the command. It uses the new report from
+the command or resumes reading if the command did not get a report.
+This applies to both scheduled and manual refreshes. It never interrupts
+a write or fingerprint enrollment.
 
 If a request expires before the write, it is discarded. You can retry
 immediately. An unconfirmed Unlock may have reached the knob. Check the

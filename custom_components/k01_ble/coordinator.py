@@ -6,7 +6,7 @@ from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from bleak.exc import BleakError
-from bleak_retry_connector import BleakClientWithServiceCache
+from bleak_retry_connector import BleakClientWithServiceCache, BleakNotFoundError
 from homeassistant.components import bluetooth, persistent_notification
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
@@ -26,6 +26,7 @@ STATUS_TIMEOUT = 10
 PRE_WRITE_WAIT = 0.4
 RESTORE_TIMEOUT = 30
 RESTORE_BACKOFF = 2
+REFRESH_GRACE = 0.5
 
 
 def available_proxies(paths):
@@ -37,27 +38,28 @@ def available_proxies(paths):
     }
 
 
-class AccessClient(BleakClientWithServiceCache):
-    """Leave time for the retry connector to reselect a proxy before expiry."""
+class ProxyClient(BleakClientWithServiceCache):
+    """Try each free proxy in Home Assistant's order before repeating."""
 
-    # Allow three useful attempts with the connector's 250 ms retry delay.
-    attempt_timeout = 3.25
-    _previous_proxy = None
+    # Leave room for four connection attempts during a status request.
+    attempt_timeout = 8
+    _tried_proxies = frozenset()
 
     def _async_get_backend_for_ble_device(self, manager, scanner, ble_device):
         """Let HA try a different free proxy after a failed connection."""
         # habluetooth asks its client about each candidate in score order.
         # A new client is created per connection, so this preference applies
         # only to retries within one request. Keep HA's own slot checks.
-        if self._previous_proxy == scanner.source and scanner.connector:
+        if scanner.connector and scanner.source in self._tried_proxies:
             paths = manager.async_scanner_devices_by_address(ble_device.address, True)
-            if available_proxies(paths) - {scanner.source}:
+            if available_proxies(paths) - self._tried_proxies:
                 return None
+            self._tried_proxies = frozenset()
         backend = super()._async_get_backend_for_ble_device(
             manager, scanner, ble_device
         )
-        if backend is not None:
-            self._previous_proxy = scanner.source if scanner.connector else None
+        if backend is not None and scanner.connector:
+            self._tried_proxies |= {scanner.source}
         return backend
 
     async def connect(self, **kwargs):
@@ -65,6 +67,12 @@ class AccessClient(BleakClientWithServiceCache):
         # cancellation and scores the available paths again on each retry.
         async with asyncio.timeout(self.attempt_timeout):
             await super().connect(**kwargs)
+
+
+class AccessClient(ProxyClient):
+    """Allow three useful attempts with the connector's 250 ms retry delay."""
+
+    attempt_timeout = 3.25
 
 
 class WeakSignalAccessClient(AccessClient):
@@ -98,6 +106,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.profile = Profile(entry.data)
         self.firmware = None
         self.mutex = asyncio.Lock()
+        self.refresh_timeout = None
         self.pending = set()
         self.idle_lock = None
         self.link_reports = {}
@@ -130,33 +139,58 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.events.appendleft({**event, **label})
         self.hass.bus.async_fire("k01_ble_access", event)
 
+    async def read_status(self, *, keep_open=False):
+        """Yield a slow refresh to a queued lock command, never interrupt a write."""
+        previous = self.data
+        while True:
+            async with self.mutex:
+                # A command or another refresh may have obtained a new report
+                # while we waited. Never treat the old snapshot as a new read.
+                if self.last_update_success and self.data is not previous:
+                    return self.data
+                grace = REFRESH_GRACE if self.pending else None
+                try:
+                    async with asyncio.timeout(grace) as self.refresh_timeout:
+                        reports, _ = await self.session(keep_open=keep_open)
+                        return reports
+                except TimeoutError:
+                    if not self.refresh_timeout.expired():
+                        raise
+                    # Rejoin the queue behind the waiting command. Resume
+                    # the read if it failed before obtaining a report.
+                    previous = self.data
+                finally:
+                    self.refresh_timeout = None
+
     async def _async_update_data(self):
-        async with self.mutex:
-            try:
-                reports, _ = await self.session()
-                return reports
-            except HomeAssistantError as exc:
-                raise UpdateFailed(str(exc)) from exc
+        try:
+            return await self.read_status()
+        except HomeAssistantError as exc:
+            raise UpdateFailed(str(exc)) from exc
 
     async def execute(self, operation=None, *, request=None, access=False):
-        async with self.mutex:
-            try:
-                reports, result = await self.session(
-                    operation,
-                    request=request,
-                    keep_open=operation is None or request is not None,
-                    access=access,
-                )
-            except (ServiceValidationError, MotorUnconfirmed):
-                raise
-            except HomeAssistantError as exc:
-                # For access requests the writer knows whether the command
-                # could have changed state. Keep unsent requests retryable.
-                if not access:
-                    self.async_set_update_error(exc)
-                raise
-            self.async_set_updated_data(reports)
-            return result
+        try:
+            if operation is None:
+                reports = await self.read_status(keep_open=True)
+                result = None
+            else:
+                async with self.mutex:
+                    reports, result = await self.session(
+                        operation,
+                        request=request,
+                        keep_open=request is not None,
+                        access=access,
+                    )
+        except (ServiceValidationError, MotorUnconfirmed):
+            raise
+        except HomeAssistantError as exc:
+            # For access requests the writer knows whether the command
+            # could have changed state. Keep unsent requests retryable.
+            if not access:
+                self.async_set_update_error(exc)
+            raise
+        self.async_set_updated_data(reports)
+        return result
 
     async def disconnect(self, lock):
         try:
@@ -232,18 +266,27 @@ class KnobCoordinator(DataUpdateCoordinator):
                     event_callback=self.record,
                     timezone=dt.DEFAULT_TIME_ZONE,
                 )
-                if access:
+                if access or operation is None:
                     paths = bluetooth.async_scanner_devices_by_address(
                         self.hass, address, connectable=True
                     )
+                    free = available_proxies(paths)
+                    if not access and len(free) > 1:
+                        lock.client_class = ProxyClient
+                if access:
                     best = max(
-                        (path.advertisement.rssi for path in paths), default=None
+                        (
+                            path.advertisement.rssi
+                            for path in paths
+                            if not path.scanner.connector or path.scanner.source in free
+                        ),
+                        default=None,
                     )
                     lock.client_class = AccessClient
                     if best is not None and best <= WEAK_SIGNAL_DBM:
                         lock.client_class = (
                             MultiProxyAccessClient
-                            if len(available_proxies(paths)) > 1
+                            if len(free) > 1
                             else WeakSignalAccessClient
                         )
                     _LOGGER.debug(
@@ -312,7 +355,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                     result = await operation(lock, reports, changed)
                     if lock.log_error:
                         raise HomeAssistantError("Invalid K01 report. Check lock state")
-                if keep_open:
+                if keep_open or (operation is None and self.pending):
                     self.link_reports = reports.copy()
                     # A refresh replaces the snapshot, including missing fields.
                     # Writes may defer unrelated settings until the idle period.
@@ -340,7 +383,10 @@ class KnobCoordinator(DataUpdateCoordinator):
                     raise HomeAssistantError(
                         "K01 operation unconfirmed. Refresh before retrying"
                     ) from exc
-                if attempt:
+                # The retry connector already exhausted its connection attempts.
+                if attempt or (
+                    operation is None and isinstance(exc, BleakNotFoundError)
+                ):
                     raise HomeAssistantError(
                         f"K01 Bluetooth setup failed ({type(exc).__name__}). "
                         "Close Smart Life and check adapter or proxy range."
@@ -363,6 +409,15 @@ class KnobCoordinator(DataUpdateCoordinator):
             deadline = asyncio.get_running_loop().time() + UNLOCK_TIMEOUT
         self.pending.add(request)
         try:
+            if (
+                key in ("unlocked", "auto_lock")
+                and self.refresh_timeout is not None
+                and self.refresh_timeout.when() is None
+            ):
+                # Give an almost-complete read a chance to supply a live link.
+                self.refresh_timeout.reschedule(
+                    asyncio.get_running_loop().time() + REFRESH_GRACE
+                )
             if action != "auto-lock" or not target:
                 return await self._write_value(action, value, key, target, deadline)
 
