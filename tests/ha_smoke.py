@@ -163,37 +163,6 @@ async def main():
 
             runtime = entry.runtime_data
 
-            # Exercise the real retry loop. A stalled GATT connect must give
-            # HA another opportunity to choose a proxy before the deadline.
-            import bleak_retry_connector as connector
-            from bleak.backends.device import BLEDevice
-
-            device = BLEDevice(PROFILE["address"], "Desk", {})
-            attempts = []
-
-            async def connect(client, **kwargs):
-                attempts.append(client)
-                if len(attempts) == 1:
-                    await asyncio.Event().wait()
-
-            with (
-                patch.object(coordinator.AccessClient, "attempt_timeout", 0.02),
-                patch.object(connector, "get_connected_devices", return_value=[]),
-                patch.object(connector, "wait_for_disconnect", return_value=None),
-                patch.object(coordinator.AccessClient, "__init__", return_value=None),
-                patch.object(
-                    coordinator.BleakClientWithServiceCache, "connect", connect
-                ),
-            ):
-                async with asyncio.timeout(1):
-                    client = await connector.establish_connection(
-                        coordinator.AccessClient,
-                        device,
-                        "Desk",
-                        use_services_cache=False,
-                    )
-                assert attempts == [client, client]
-
             async def motor_only(knob):
                 knob.report([SimpleNamespace(id=47, value=knob.state[47])])
 

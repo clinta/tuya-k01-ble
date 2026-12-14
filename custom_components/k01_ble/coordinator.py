@@ -33,6 +33,30 @@ class AccessClient(BleakClientWithServiceCache):
 
     # Allow three useful attempts with the connector's 250 ms retry delay.
     attempt_timeout = 3.25
+    _previous_proxy = None
+
+    def _async_get_backend_for_ble_device(self, manager, scanner, ble_device):
+        """Let HA try a different free proxy after a failed connection."""
+        # habluetooth asks its client about each candidate in score order.
+        # A new client is created per connection, so this preference applies
+        # only to retries within one request. Keep HA's own slot checks.
+        if self._previous_proxy == scanner.source and scanner.connector:
+            for path in manager.async_scanner_devices_by_address(
+                ble_device.address, True
+            ):
+                other = path.scanner
+                if (
+                    other.source != scanner.source
+                    and other.connector
+                    and other.connector.can_connect()
+                ):
+                    return None
+        backend = super()._async_get_backend_for_ble_device(
+            manager, scanner, ble_device
+        )
+        if backend is not None:
+            self._previous_proxy = scanner.source if scanner.connector else None
+        return backend
 
     async def connect(self, **kwargs):
         # Bound only the GATT connection. HA records a failed path on

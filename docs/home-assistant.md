@@ -178,8 +178,10 @@ If the strongest available signal is −80 dBm or weaker, the integration
 allows up to 7 seconds per attempt. This gives a weak proxy more time to
 hear the knob. The signal estimate uses existing Bluetooth advertisements.
 It adds no polling. Home Assistant ranks the adapters and proxies again
-on retry and may choose the same proxy. The ten-second deadline still
-covers the queue, connection attempts, authentication, and confirmation.
+on retry. If another proxy can connect, the integration skips the one
+that just failed for that attempt. It can still retry a single proxy.
+The ten-second deadline covers the queue, connection attempts,
+authentication, and confirmation.
 
 If a request expires before the write, it is discarded. You can retry
 immediately. An unconfirmed Unlock may have reached the knob. Check the
@@ -290,6 +292,12 @@ its Bluetooth and USB manifest dependencies and aiohasupervisor.
 From the repository root run `PYTHONPATH=. python tests/ha_smoke.py`. It
 simulates a failed write to verify that the lock becomes unavailable and
 recovers with Refresh.
+
+Run `PYTHONPATH=. python tests/ha_proxy.py` in the same environment to
+check retry routing. This test exercises Home Assistant's Bluetooth client
+with simulated proxies. The per-client retry preference uses habluetooth's
+internal backend selection method, so run this test when upgrading
+habluetooth.
 
 The bundled transport is from [Tuya-BLE](https://github.com/ShonP40/Tuya-BLE/tree/ea8219a6de4bba05dacaeddaa6a01e435c856b65)
 under the MIT license included in the package.

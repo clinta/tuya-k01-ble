@@ -1,0 +1,94 @@
+"""Exercise the actual Home Assistant proxy selector without a Bluetooth radio."""
+
+import asyncio
+from unittest.mock import patch
+
+import bleak_retry_connector as connector
+from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
+from habluetooth.base_scanner import BaseHaScanner
+from habluetooth.central_manager import set_manager
+from habluetooth.manager import BluetoothManager
+from habluetooth.models import HaBluetoothConnector
+from habluetooth.scanner_device import BluetoothScannerDevice
+from habluetooth.usage import install_multiple_bleak_catcher
+
+ADDRESS = "AA:BB:CC:DD:EE:FF"
+
+
+async def main():
+    # HA wraps the Bleak client before loading integrations. Use the same
+    # order so that the test exercises HA's real backend and slot selection.
+    install_multiple_bleak_catcher()
+    from custom_components.k01_ble.coordinator import (
+        AccessClient,
+        WeakSignalAccessClient,
+    )
+
+    class Manager(BluetoothManager):
+        def _discover_service_info(self, service_info):
+            raise AssertionError("Test must not scan for devices")
+
+        def async_scanner_devices_by_address(self, address, connectable):
+            assert address == ADDRESS and connectable
+            return paths
+
+        def async_scanner_by_source(self, source):
+            return scanners[source]
+
+    class Backend:
+        def __init__(self, device, **kwargs):
+            self.source = device.details["source"]
+            self.is_connected = False
+
+        async def connect(self, *args, **kwargs):
+            attempts.append(self.source)
+            if len(attempts) == 1:
+                await asyncio.Event().wait()
+            self.is_connected = True
+
+    for client_class in (AccessClient, WeakSignalAccessClient):
+        for alternate in ("free", "busy", "absent"):
+            manager = Manager()
+            set_manager(manager)
+            attempts = []
+            paths = []
+            scanners = {}
+            for source, signal in (("primary", -82), ("fallback", -92)):
+                if source == "fallback" and alternate == "absent":
+                    continue
+                available = source == "primary" or alternate == "free"
+                scanner = BaseHaScanner(
+                    source,
+                    source,
+                    HaBluetoothConnector(Backend, source, lambda free=available: free),
+                    True,
+                )
+                scanners[source] = scanner
+                device = BLEDevice(ADDRESS, "Desk", {"source": source})
+                adv = AdvertisementData("Desk", {}, {}, [], None, signal, ())
+                paths.append(BluetoothScannerDevice(scanner, device, adv))
+
+            with (
+                patch.object(client_class, "attempt_timeout", 0.02),
+                patch.object(connector, "get_connected_devices", return_value=[]),
+                patch.object(connector, "wait_for_disconnect", return_value=None),
+            ):
+                async with asyncio.timeout(1):
+                    client = await connector.establish_connection(
+                        client_class,
+                        paths[0].ble_device,
+                        "Desk",
+                        use_services_cache=False,
+                    )
+            assert client.is_connected
+            assert attempts == [
+                "primary",
+                "fallback" if alternate == "free" else "primary",
+            ], attempts
+            assert all(s.connections_in_progress() == 0 for s in scanners.values())
+    print("HA proxy retries passed with a free, busy and absent alternate")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
