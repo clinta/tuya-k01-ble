@@ -28,6 +28,15 @@ RESTORE_TIMEOUT = 30
 RESTORE_BACKOFF = 2
 
 
+def available_proxies(paths):
+    """Return proxy sources with a free connection slot, excluding local adapters."""
+    return {
+        path.scanner.source
+        for path in paths
+        if path.scanner.connector and path.scanner.connector.can_connect()
+    }
+
+
 class AccessClient(BleakClientWithServiceCache):
     """Leave time for the retry connector to reselect a proxy before expiry."""
 
@@ -41,16 +50,9 @@ class AccessClient(BleakClientWithServiceCache):
         # A new client is created per connection, so this preference applies
         # only to retries within one request. Keep HA's own slot checks.
         if self._previous_proxy == scanner.source and scanner.connector:
-            for path in manager.async_scanner_devices_by_address(
-                ble_device.address, True
-            ):
-                other = path.scanner
-                if (
-                    other.source != scanner.source
-                    and other.connector
-                    and other.connector.can_connect()
-                ):
-                    return None
+            paths = manager.async_scanner_devices_by_address(ble_device.address, True)
+            if available_proxies(paths) - {scanner.source}:
+                return None
         backend = super()._async_get_backend_for_ble_device(
             manager, scanner, ble_device
         )
@@ -71,6 +73,12 @@ class WeakSignalAccessClient(AccessClient):
     # A weak proxy took 6.9 s to connect. Short retries kept interrupting it.
     # The outer access deadline still includes setup, the write and confirmation.
     attempt_timeout = 7
+
+
+class MultiProxyAccessClient(AccessClient):
+    """Share the deadline between two weak proxies, including retry backoff."""
+
+    attempt_timeout = 4.9
 
 
 class MotorUnconfirmed(HomeAssistantError):
@@ -231,11 +239,13 @@ class KnobCoordinator(DataUpdateCoordinator):
                     best = max(
                         (path.advertisement.rssi for path in paths), default=None
                     )
-                    lock.client_class = (
-                        WeakSignalAccessClient
-                        if best is not None and best <= WEAK_SIGNAL_DBM
-                        else AccessClient
-                    )
+                    lock.client_class = AccessClient
+                    if best is not None and best <= WEAK_SIGNAL_DBM:
+                        lock.client_class = (
+                            MultiProxyAccessClient
+                            if len(available_proxies(paths)) > 1
+                            else WeakSignalAccessClient
+                        )
                     _LOGGER.debug(
                         "%s: strongest signal %s dBm, connect attempt limit %.2fs",
                         self.config_entry.title,

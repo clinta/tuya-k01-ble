@@ -460,18 +460,34 @@ async def main():
                     raise AssertionError("Accepted missing proxy")
             assert not runtime.pending and not FakeKnob.active
             assert hass.states.get("switch.desk_auto_lock").state == "on"
-            weak = SimpleNamespace(advertisement=SimpleNamespace(rssi=-91))
-            strong = SimpleNamespace(advertisement=SimpleNamespace(rssi=-66))
-            paths.return_value = [weak, strong]
+
+            def route(name, rssi, free=True):
+                return SimpleNamespace(
+                    advertisement=SimpleNamespace(rssi=rssi),
+                    scanner=SimpleNamespace(
+                        source=name, connector=SimpleNamespace(can_connect=lambda: free)
+                    ),
+                )
+
+            weak = route("first", -91)
+            paths.return_value = [weak, route("second", -66)]
             await runtime.set_value(*disable)
             assert runtime.idle_lock.client_class is coordinator.AccessClient
             assert runtime.data["auto_lock"] is False
             await runtime.set_value(*enable)
-            await runtime.close_idle()
-            paths.return_value = [weak]
-            await call("lock", "unlock")
-            assert runtime.idle_lock.client_class is coordinator.WeakSignalAccessClient
-            await call("lock", "lock")
+            for routes, expected in (
+                ([weak], coordinator.WeakSignalAccessClient),
+                (
+                    [weak, route("second", -95, False)],
+                    coordinator.WeakSignalAccessClient,
+                ),
+                ([weak, route("second", -95)], coordinator.MultiProxyAccessClient),
+            ):
+                await runtime.close_idle()
+                paths.return_value = routes
+                await call("lock", "unlock")
+                assert runtime.idle_lock.client_class is expected
+                await call("lock", "lock")
             paths.return_value = []
 
             # A disable that reached the knob but lost its reply needs a

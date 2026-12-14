@@ -22,6 +22,7 @@ async def main():
     install_multiple_bleak_catcher()
     from custom_components.k01_ble.coordinator import (
         AccessClient,
+        MultiProxyAccessClient,
         WeakSignalAccessClient,
     )
 
@@ -47,7 +48,7 @@ async def main():
                 await asyncio.Event().wait()
             self.is_connected = True
 
-    for client_class in (AccessClient, WeakSignalAccessClient):
+    for client_class in (AccessClient, WeakSignalAccessClient, MultiProxyAccessClient):
         for alternate in ("free", "busy", "absent"):
             manager = Manager()
             set_manager(manager)

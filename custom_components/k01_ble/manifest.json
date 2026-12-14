@@ -13,5 +13,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/clinta/tuya-k01-ble/issues",
   "requirements": [],
-  "version": "0.2.9"
+  "version": "0.2.10"
 }
