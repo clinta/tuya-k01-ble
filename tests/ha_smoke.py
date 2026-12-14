@@ -105,6 +105,9 @@ async def main():
             patch.object(
                 bluetooth, "async_ble_device_from_address", return_value=proxy
             ) as lookup,
+            patch.object(
+                bluetooth, "async_scanner_devices_by_address", return_value=[]
+            ) as paths,
             patch("custom_components.k01_ble.coordinator.K01", FakeKnob),
         ):
             flow = hass.config_entries.flow
@@ -174,7 +177,7 @@ async def main():
                     await asyncio.Event().wait()
 
             with (
-                patch.object(coordinator, "CONNECT_ATTEMPT_TIMEOUT", 0.02),
+                patch.object(coordinator.AccessClient, "attempt_timeout", 0.02),
                 patch.object(connector, "get_connected_devices", return_value=[]),
                 patch.object(connector, "wait_for_disconnect", return_value=None),
                 patch.object(coordinator.AccessClient, "__init__", return_value=None),
@@ -488,10 +491,19 @@ async def main():
                     raise AssertionError("Accepted missing proxy")
             assert not runtime.pending and not FakeKnob.active
             assert hass.states.get("switch.desk_auto_lock").state == "on"
+            weak = SimpleNamespace(advertisement=SimpleNamespace(rssi=-91))
+            strong = SimpleNamespace(advertisement=SimpleNamespace(rssi=-66))
+            paths.return_value = [weak, strong]
             await runtime.set_value(*disable)
             assert runtime.idle_lock.client_class is coordinator.AccessClient
             assert runtime.data["auto_lock"] is False
             await runtime.set_value(*enable)
+            await runtime.close_idle()
+            paths.return_value = [weak]
+            await call("lock", "unlock")
+            assert runtime.idle_lock.client_class is coordinator.WeakSignalAccessClient
+            await call("lock", "lock")
+            paths.return_value = []
 
             # A disable that reached the knob but lost its reply needs a
             # confirmed restore, even after the access deadline expired.

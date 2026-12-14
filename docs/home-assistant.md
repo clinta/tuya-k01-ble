@@ -173,10 +173,13 @@ when finished. Longer auto-lock delays require a new connection.
 Unlock and disabling auto-lock expire after 10 seconds, including time
 queued behind other work. Duplicate commands in progress are rejected.
 Different knobs can connect independently. For Unlock and disabling
-auto-lock, each Bluetooth connection attempt has a 3.25-second limit.
-Home Assistant ranks the available adapters and proxies again on retry.
-It may choose the same proxy. The ten-second deadline still covers the
-queue, connection attempts, authentication, and command confirmation.
+auto-lock, a Bluetooth connection attempt normally gets 3.25 seconds.
+If the strongest available signal is −80 dBm or weaker, the integration
+allows up to 7 seconds per attempt. This gives a weak proxy more time to
+hear the knob. The signal estimate uses existing Bluetooth advertisements.
+It adds no polling. Home Assistant ranks the adapters and proxies again
+on retry and may choose the same proxy. The ten-second deadline still
+covers the queue, connection attempts, authentication, and confirmation.
 
 If a request expires before the write, it is discarded. You can retry
 immediately. An unconfirmed Unlock may have reached the knob. Check the

@@ -19,9 +19,7 @@ from .tuya_ble.exceptions import TuyaBLEError
 
 _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
-# Allow three useful attempts with the connector's 250 ms retry delay.
-# At 3 s a fourth connection started with only 250 ms left to finish.
-CONNECT_ATTEMPT_TIMEOUT = 3.25
+WEAK_SIGNAL_DBM = -80
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
 STATUS_TIMEOUT = 10
@@ -33,11 +31,22 @@ RESTORE_BACKOFF = 2
 class AccessClient(BleakClientWithServiceCache):
     """Leave time for the retry connector to reselect a proxy before expiry."""
 
+    # Allow three useful attempts with the connector's 250 ms retry delay.
+    attempt_timeout = 3.25
+
     async def connect(self, **kwargs):
         # Bound only the GATT connection. HA records a failed path on
         # cancellation and scores the available paths again on each retry.
-        async with asyncio.timeout(CONNECT_ATTEMPT_TIMEOUT):
+        async with asyncio.timeout(self.attempt_timeout):
             await super().connect(**kwargs)
+
+
+class WeakSignalAccessClient(AccessClient):
+    """Allow a slow connection when even the strongest route is weak."""
+
+    # A weak proxy took 6.9 s to connect. Short retries kept interrupting it.
+    # The outer access deadline still includes setup, the write and confirmation.
+    attempt_timeout = 7
 
 
 class MotorUnconfirmed(HomeAssistantError):
@@ -192,7 +201,23 @@ class KnobCoordinator(DataUpdateCoordinator):
                     timezone=dt.DEFAULT_TIME_ZONE,
                 )
                 if access:
-                    lock.client_class = AccessClient
+                    paths = bluetooth.async_scanner_devices_by_address(
+                        self.hass, address, connectable=True
+                    )
+                    best = max(
+                        (path.advertisement.rssi for path in paths), default=None
+                    )
+                    lock.client_class = (
+                        WeakSignalAccessClient
+                        if best is not None and best <= WEAK_SIGNAL_DBM
+                        else AccessClient
+                    )
+                    _LOGGER.debug(
+                        "%s: strongest signal %s dBm, connect attempt limit %.2fs",
+                        self.config_entry.title,
+                        best,
+                        lock.client_class.attempt_timeout,
+                    )
             # Repeated status requests often return battery alone. On a live
             # link an opposite motor/auto-lock report makes a pre-read redundant.
             # The new command still needs its own matching report.
