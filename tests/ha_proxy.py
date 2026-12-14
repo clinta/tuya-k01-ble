@@ -1,6 +1,7 @@
 """Exercise the actual Home Assistant proxy selector without a Bluetooth radio."""
 
 import asyncio
+from time import monotonic
 from unittest.mock import patch
 
 import bleak_retry_connector as connector
@@ -49,6 +50,11 @@ async def main():
                 await asyncio.Event().wait()
             self.is_connected = True
 
+    class Scanner(BaseHaScanner):
+        @property
+        def discovered_device_timestamps(self):
+            return {ADDRESS: monotonic() - (60 if alternate == "stale" else 2)}
+
     for client_class in (
         AccessClient,
         WeakSignalAccessClient,
@@ -60,6 +66,9 @@ async def main():
             ("busy", ["primary", "primary"]),
             ("absent", ["primary", "primary"]),
             ("third", ["primary", "fallback", "third"]),
+            ("penalized", ["fallback", "primary"]),
+            ("stale", ["fallback", "third"]),
+            ("occupied", ["fallback", "third"]),
         ):
             manager = Manager()
             set_manager(manager)
@@ -67,17 +76,30 @@ async def main():
             paths = []
             scanners = {}
             for source, signal in (("primary", -82), ("fallback", -92), ("third", -96)):
-                if source == "third" and alternate != "third":
+                if source == "third" and alternate in ("free", "busy", "absent"):
                     continue
                 if source == "fallback" and alternate == "absent":
                     continue
-                available = source == "primary" or alternate != "busy"
-                scanner = BaseHaScanner(
+                available = not (
+                    (source == "fallback" and alternate == "busy")
+                    or (source == "primary" and alternate == "occupied")
+                )
+                scanner = Scanner(
                     source,
                     source,
                     HaBluetoothConnector(Backend, source, lambda free=available: free),
                     True,
                 )
+                if source == "primary" and alternate in (
+                    "penalized",
+                    "stale",
+                    "occupied",
+                ):
+                    # Reproduce HA ranking a formerly unreliable but strong
+                    # proxy below two weaker routes.
+                    for _ in range(7):
+                        scanner._add_connecting(ADDRESS)
+                        scanner._finished_connecting(ADDRESS, False)
                 scanners[source] = scanner
                 device = BLEDevice(ADDRESS, "Desk", {"source": source})
                 adv = AdvertisementData("Desk", {}, {}, [], None, signal, ())
@@ -98,7 +120,9 @@ async def main():
             assert client.is_connected
             assert attempts == expected, attempts
             assert all(s.connections_in_progress() == 0 for s in scanners.values())
-    print("HA proxy retries passed with free, busy, absent and third proxies")
+    print(
+        "HA proxy retry, slot availability, signal recency and failure history passed"
+    )
 
 
 if __name__ == "__main__":

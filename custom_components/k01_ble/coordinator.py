@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, BleakNotFoundError
@@ -39,7 +40,7 @@ def available_proxies(paths):
 
 
 class ProxyClient(BleakClientWithServiceCache):
-    """Try each free proxy in Home Assistant's order before repeating."""
+    """Keep HA's first choice, then try other available proxies before repeating."""
 
     # Leave room for four connection attempts during a status request.
     attempt_timeout = 8
@@ -50,11 +51,30 @@ class ProxyClient(BleakClientWithServiceCache):
         # habluetooth asks its client about each candidate in score order.
         # A new client is created per connection, so this preference applies
         # only to retries within one request. Keep HA's own slot checks.
-        if scanner.connector and scanner.source in self._tried_proxies:
+        if scanner.connector and self._tried_proxies:
             paths = manager.async_scanner_devices_by_address(ble_device.address, True)
-            if available_proxies(paths) - self._tried_proxies:
+            free = available_proxies(paths)
+            remaining = free - self._tried_proxies
+            if not remaining:
+                self._tried_proxies = frozenset()
+            elif scanner.source not in remaining:
                 return None
-            self._tried_proxies = frozenset()
+            elif len(self._tried_proxies) == 1 and len(remaining) > 1:
+                # Old failure penalties can put the strongest proxy last for
+                # many requests. Give it one chance if it still hears the knob.
+                strongest = max(
+                    (p for p in paths if p.scanner.source in free),
+                    key=lambda path: path.advertisement.rssi,
+                ).scanner
+                heard = strongest.discovered_device_timestamps.get(ble_device.address)
+                if (
+                    strongest.source in remaining
+                    and strongest.source != scanner.source
+                    and not strongest.connections_in_progress()
+                    and heard is not None
+                    and monotonic() - heard <= UNLOCK_TIMEOUT
+                ):
+                    return None
         backend = super()._async_get_backend_for_ble_device(
             manager, scanner, ble_device
         )

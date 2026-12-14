@@ -180,6 +180,10 @@ each proxy has time to connect. With fewer free proxies and a weak signal,
 the limit is 7 seconds. The estimate uses existing Bluetooth advertisements.
 It adds no polling. Home Assistant ranks the adapters and proxies again
 on retry. Connection attempts try each free proxy before repeating one.
+If earlier failures pushed the strongest proxy down the list, the first
+retry gives it a chance when it has heard the knob within ten seconds,
+has a free slot and is not already trying to connect. This preference
+applies only to this knob's connection.
 The ten-second deadline covers the queue, connection attempts,
 authentication, and confirmation.
 
