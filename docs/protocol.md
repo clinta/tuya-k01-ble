@@ -15,6 +15,56 @@ passwords and gateway unlocking. This fingerprint-only knob has no keypad.
 The CLI does not manage gateway permissions, weekly schedules, Smart Scenes,
 scheduled muting or firmware. Other product IDs are rejected before connection.
 
+## Motor state by firmware
+
+DP 47 reports the motor state. On the tested knobs, `true` meant unlocked
+and `false` meant locked. DP 33 tells us whether automatic locking is
+enabled. It cannot establish the current motor position.
+
+| Product ID | Bluetooth firmware | Result of a fresh status read |
+| --- | --- | --- |
+| `a0wnqgxs` | 1.7 | Motor state missing |
+| `jy0o3mwz` | 2.0 | Home Assistant received a motor state |
+| `cckgvpnn` | 2.1 | The full BLE status report included DP 47 |
+
+On 1.7, DPs 36, 76, 33 and 77 arrived after authentication, before
+we sent a query. We tested Tuya's [all-DP and selective queries](https://developer.tuya.com/en/docs/iot-device-dev/Callback-BLE?id=Karulz5ody97z)
+with command `0x0003` and three payloads (`[]`, `[47]`, and `[33, 47, 31]`,
+decimal). The knob acknowledged all three. The only additional field
+observed in response was battery (DP 8).
+
+During a live unlock and automatic relock, 1.7 sent DP 47 on both
+transitions. Asking for DP 47 while unlocked and again after relocking
+produced a battery report each time. The integration therefore leaves
+motor state unknown on a fresh connection without DP 47.
+
+## Firmware update evidence
+
+The 1.7 and 2.1 devices both reported hardware version 1.0 and Tuya
+protocol 4.2. All three product IDs shared a firmware key in Tuya's
+cloud. [Tuya can limit a firmware release by product ID](https://developer.tuya.com/en/docs/iot/firmware-management?id=Kaodpujhzrfuu).
+These identifiers alone cannot establish board or image compatibility.
+
+On two connections to the `a0wnqgxs` knob running 1.7, HCI Read Remote
+Version Information returned company `0x005D` (Realtek), Link Layer
+version `0x0A` (Bluetooth 5.1) and subversion `0x8762`. GATT discovery
+showed services `1800`, `1801` and `FD50`. The standard Device Information
+service (`180A`) was absent.
+
+The reader assembly was marked `EL605TY`. The visible chip appears to
+have eight contacts per side. [Realtek's RTL8762D table](https://www.realmcu.com/en/Products/RTL8762D-Series)
+lists the RTL8762DGF (512 KB flash) and RTL8762DGF-VS (1 MB) with that
+32-pin package and Bluetooth version. The part marking was obscured. The controller
+subversion alone cannot confirm the exact chip or its boot configuration.
+
+The 1.7 device returned a nine-byte response to the initial
+[Bluetooth OTA request](https://developer.tuya.com/en/docs/iot-device-dev/OTA_BLE?id=Kawer1ehuv8si).
+It indicated acceptance, OTA protocol 3 and a maximum packet size of
+512 bytes. The driver's normal response waiter timed out despite the
+received frame. No file metadata or firmware bytes were sent. The knob
+reconnected and operated normally afterward. The documented OTA protocol
+provides no command to read back the installed image.
+
 ## Access window tests
 
 **Earlier test with the old 24-byte format.** The desk knob acknowledged
