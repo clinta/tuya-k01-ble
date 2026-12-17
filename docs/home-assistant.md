@@ -187,8 +187,15 @@ applies only to this knob's connection.
 The ten-second deadline covers the queue, connection attempts,
 authentication, and confirmation.
 
-When at least two proxies are available, a status refresh allows up to
-eight seconds per connection attempt. If a lock, unlock or auto-lock
+When at least two proxies are available, status refreshes and non-access
+commands (such as Lock, enabling auto-lock, and settings) rotate across free
+proxies, allowing up to eight seconds per connection attempt on strong links or
+eleven seconds when the strongest signal is −80 dBm or weaker. If a scheduled
+refresh fails to connect once while polling is enabled, the integration keeps
+the previous state and schedules one retry in 90 seconds; a second consecutive
+miss marks the lock unavailable until the next polling interval. A non-access
+command that fails to connect before writing raises an error without marking
+the lock unavailable. If a lock, unlock or auto-lock
 command arrives during a refresh, the refresh has half a second to
 finish before it yields to the command. It uses the new report from
 the command or resumes reading if the command did not get a report.

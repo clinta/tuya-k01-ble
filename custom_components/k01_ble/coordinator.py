@@ -28,6 +28,7 @@ PRE_WRITE_WAIT = 0.4
 RESTORE_TIMEOUT = 30
 RESTORE_BACKOFF = 2
 REFRESH_GRACE = 0.5
+RETRY_REFRESH_SECONDS = 90
 
 
 def available_proxies(paths):
@@ -89,6 +90,12 @@ class ProxyClient(BleakClientWithServiceCache):
             await super().connect(**kwargs)
 
 
+class WeakSignalProxyClient(ProxyClient):
+    """Allow a slower weak-signal connection on non-access sessions while rotating."""
+
+    attempt_timeout = 11
+
+
 class AccessClient(ProxyClient):
     """Allow three useful attempts with the connector's 250 ms retry delay."""
 
@@ -113,6 +120,14 @@ class MotorUnconfirmed(HomeAssistantError):
     """The command returned but the knob never reported the motor position."""
 
 
+class BluetoothSetupError(HomeAssistantError):
+    """Bluetooth setup failed before any state-changing write began."""
+
+
+class EmptyStatusError(HomeAssistantError):
+    """The knob acknowledged status without sending any usable fields."""
+
+
 class KnobCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
         minutes = entry.data["interval"]
@@ -134,6 +149,8 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.stop_listening = None
         self.events = deque(maxlen=100)
         self.cancel_check = None
+        self.cancel_retry = None
+        self.missed_refreshes = 0
 
     @property
     def supports_battery(self):
@@ -182,11 +199,57 @@ class KnobCoordinator(DataUpdateCoordinator):
                 finally:
                     self.refresh_timeout = None
 
+    def clear_retry(self, *, reset_misses=True):
+        if self.cancel_retry:
+            self.cancel_retry()
+            self.cancel_retry = None
+        if reset_misses:
+            self.missed_refreshes = 0
+
+    async def _retry_refresh(self, _now=None):
+        self.cancel_retry = None
+        await self.async_refresh()
+
+    def schedule_retry(self):
+        if (
+            self.update_interval is None
+            or self.update_interval.total_seconds() <= RETRY_REFRESH_SECONDS
+        ):
+            return
+        if self.cancel_retry:
+            self.cancel_retry()
+        self.cancel_retry = async_call_later(
+            self.hass, RETRY_REFRESH_SECONDS, self._retry_refresh
+        )
+
     async def _async_update_data(self):
         try:
-            return await self.read_status()
+            reports = await self.read_status()
         except HomeAssistantError as exc:
+            if (
+                self.data is not None
+                and self.last_update_success
+                and self.update_interval is not None
+                and self.missed_refreshes == 0
+                and isinstance(exc, (BluetoothSetupError, EmptyStatusError))
+            ):
+                self.missed_refreshes = 1
+                self.schedule_retry()
+                delay = min(
+                    RETRY_REFRESH_SECONDS, int(self.update_interval.total_seconds())
+                )
+                _LOGGER.warning(
+                    "%s: K01 refresh failed (%s); keeping previous state and "
+                    "retrying in %ds",
+                    self.config_entry.title,
+                    exc,
+                    delay,
+                )
+                return self.data
+            self.clear_retry(reset_misses=False)
             raise UpdateFailed(str(exc)) from exc
+        self.clear_retry()
+        return reports
 
     async def execute(self, operation=None, *, request=None, access=False):
         try:
@@ -206,9 +269,16 @@ class KnobCoordinator(DataUpdateCoordinator):
         except HomeAssistantError as exc:
             # For access requests the writer knows whether the command
             # could have changed state. Keep unsent requests retryable.
-            if not access:
+            # Unsent non-access commands also leave lock state unchanged.
+            if not access and (
+                operation is None or not isinstance(exc, BluetoothSetupError)
+            ):
+                was_available = self.last_update_success
                 self.async_set_update_error(exc)
+                if operation is None and was_available:
+                    self.schedule_retry()
             raise
+        self.clear_retry()
         self.async_set_updated_data(reports)
         return result
 
@@ -237,6 +307,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         if not updates:
             return
         self.link_reports.update(updates)
+        self.clear_retry()
         self.async_set_updated_data({**self.data, **updates})
         if updates.get("unlocked") is False and self.cancel_check:
             self.cancel_check()
@@ -277,7 +348,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                     self.hass, address, connectable=True
                 )
                 if device is None:
-                    raise HomeAssistantError(
+                    raise BluetoothSetupError(
                         "No connectable Bluetooth adapter sees this lock"
                     )
                 lock = K01(
@@ -286,29 +357,30 @@ class KnobCoordinator(DataUpdateCoordinator):
                     event_callback=self.record,
                     timezone=dt.DEFAULT_TIME_ZONE,
                 )
-                if access or operation is None:
-                    paths = bluetooth.async_scanner_devices_by_address(
-                        self.hass, address, connectable=True
-                    )
-                    free = available_proxies(paths)
-                    if not access and len(free) > 1:
-                        lock.client_class = ProxyClient
+                paths = bluetooth.async_scanner_devices_by_address(
+                    self.hass, address, connectable=True
+                )
+                free = available_proxies(paths)
+                best = max(
+                    (
+                        path.advertisement.rssi
+                        for path in paths
+                        if not path.scanner.connector or path.scanner.source in free
+                    ),
+                    default=None,
+                )
+                weak = best is not None and best <= WEAK_SIGNAL_DBM
                 if access:
-                    best = max(
-                        (
-                            path.advertisement.rssi
-                            for path in paths
-                            if not path.scanner.connector or path.scanner.source in free
-                        ),
-                        default=None,
-                    )
                     lock.client_class = AccessClient
-                    if best is not None and best <= WEAK_SIGNAL_DBM:
+                    if weak:
                         lock.client_class = (
                             MultiProxyAccessClient
                             if len(free) > 1
                             else WeakSignalAccessClient
                         )
+                elif len(free) > 1:
+                    lock.client_class = WeakSignalProxyClient if weak else ProxyClient
+                if access or len(free) > 1:
                     _LOGGER.debug(
                         "%s: strongest signal %s dBm, connect attempt limit %.2fs",
                         self.config_entry.title,
@@ -338,8 +410,13 @@ class KnobCoordinator(DataUpdateCoordinator):
             operation_started = False
             started = asyncio.get_running_loop().time()
             phase = "Bluetooth setup and status request"
+            setup_timeout = (
+                55
+                if getattr(lock, "client_class", None) is WeakSignalProxyClient
+                else 40
+            )
             try:
-                async with asyncio.timeout(40):
+                async with asyncio.timeout(setup_timeout):
                     if fresh:
                         await lock.initialize()
                     if read_status:
@@ -355,7 +432,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                         await asyncio.wait_for(snapshot.wait(), wait)
                     except TimeoutError:
                         if key is None and not reports:
-                            raise HomeAssistantError(
+                            raise EmptyStatusError(
                                 "K01 acknowledged the status request but returned "
                                 "no usable status. Refresh to try again."
                             ) from None
@@ -404,10 +481,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                         "K01 operation unconfirmed. Refresh before retrying"
                     ) from exc
                 # The retry connector already exhausted its connection attempts.
-                if attempt or (
-                    operation is None and isinstance(exc, BleakNotFoundError)
-                ):
-                    raise HomeAssistantError(
+                if attempt or (fresh and isinstance(exc, BleakNotFoundError)):
+                    raise BluetoothSetupError(
                         f"K01 Bluetooth setup failed ({type(exc).__name__}). "
                         "Close Smart Life and check adapter or proxy range."
                     ) from exc
@@ -554,5 +629,6 @@ class KnobCoordinator(DataUpdateCoordinator):
     async def async_shutdown(self):
         if self.cancel_check:
             self.cancel_check()
+        self.clear_retry()
         await self.close_idle()
         await super().async_shutdown()

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -546,8 +547,118 @@ async def main():
                 await call("lock", "lock")
             await runtime.close_idle()
             await runtime.execute()
+            assert runtime.idle_lock.client_class is coordinator.WeakSignalProxyClient
+            await runtime.close_idle()
+            await call("lock", "lock")
+            assert runtime.idle_lock.client_class is coordinator.WeakSignalProxyClient
+            await runtime.close_idle()
+            paths.return_value = [weak, route("second", -66)]
+            await runtime.execute()
             assert runtime.idle_lock.client_class is coordinator.ProxyClient
+            await runtime.close_idle()
+            await call("lock", "lock")
+            assert runtime.idle_lock.client_class is coordinator.ProxyClient
+            await runtime.close_idle()
             paths.return_value = []
+
+            # Pre-write Bluetooth setup failures on non-access commands (such as
+            # lock.lock) must not do a second outer BleakNotFoundError loop or
+            # strand valid entities unavailable.
+            from bleak_retry_connector import BleakNotFoundError
+
+            async def fail_init(knob):
+                FakeKnob.active += 1
+                raise BleakNotFoundError("not found")
+
+            with patch.object(
+                FakeKnob, "initialize", autospec=True, side_effect=fail_init
+            ) as init_fail:
+                try:
+                    await call("lock", "lock")
+                except HomeAssistantError as exc:
+                    assert "BleakNotFoundError" in str(exc)
+                else:
+                    raise AssertionError("Accepted failed lock setup")
+                assert init_fail.await_count == 1
+            assert hass.states.get("lock.desk").state == "locked"
+            assert runtime.last_update_success
+
+            # With polling enabled, a single transient refresh miss keeps the
+            # previous state and schedules one quick retry; a second consecutive
+            # miss marks the lock unavailable without a retry loop.
+            runtime.update_interval = timedelta(minutes=30)
+            try:
+                with (
+                    patch.object(coordinator, "async_call_later") as later,
+                    patch.object(
+                        bluetooth, "async_ble_device_from_address", return_value=None
+                    ),
+                ):
+                    await runtime.async_refresh()
+                    assert runtime.last_update_success
+                    assert runtime.missed_refreshes == 1
+                    assert hass.states.get("lock.desk").state == "locked"
+                    assert later.call_count == 1
+                    retry_delay, retry_cb = later.call_args.args[1:]
+                    assert retry_delay == coordinator.RETRY_REFRESH_SECONDS
+
+                # Retry succeeds before a second miss: stays available and clears.
+                await retry_cb(None)
+                assert runtime.last_update_success and runtime.missed_refreshes == 0
+                assert runtime.cancel_retry is None
+
+                # Two consecutive misses mark unavailable without another quick retry.
+                with (
+                    patch.object(coordinator, "async_call_later") as later,
+                    patch.object(
+                        bluetooth, "async_ble_device_from_address", return_value=None
+                    ),
+                ):
+                    await runtime.async_refresh()
+                    assert runtime.last_update_success and later.call_count == 1
+                    _, retry_cb = later.call_args.args[1:]
+                    await retry_cb(None)
+                    assert not runtime.last_update_success
+                    assert hass.states.get("lock.desk").state == "unavailable"
+                    assert later.call_count == 1
+                await runtime.async_refresh()
+                assert runtime.last_update_success and runtime.missed_refreshes == 0
+
+                # A successful command during the retry window cancels the retry.
+                with (
+                    patch.object(
+                        bluetooth, "async_ble_device_from_address", return_value=None
+                    ),
+                ):
+                    await runtime.async_refresh()
+                    assert runtime.cancel_retry is not None
+                await call("lock", "lock")
+                assert runtime.cancel_retry is None and runtime.missed_refreshes == 0
+                await runtime.close_idle()
+
+                # Manual Refresh failure still marks unavailable and schedules one retry.
+                with (
+                    patch.object(coordinator, "async_call_later") as later,
+                    patch.object(
+                        bluetooth, "async_ble_device_from_address", return_value=None
+                    ),
+                ):
+                    try:
+                        await runtime.execute()
+                    except HomeAssistantError:
+                        pass
+                    else:
+                        raise AssertionError("Accepted failed manual refresh")
+                    assert not runtime.last_update_success
+                    assert hass.states.get("lock.desk").state == "unavailable"
+                    assert later.call_count == 1
+                await runtime.async_refresh()
+                assert runtime.last_update_success
+                runtime.clear_retry()
+            finally:
+                runtime.update_interval = None
+                runtime.clear_retry()
+                await runtime.async_refresh()
 
             # A disable that reached the knob but lost its reply needs a
             # confirmed restore, even after the access deadline expired.

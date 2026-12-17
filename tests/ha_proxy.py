@@ -26,6 +26,7 @@ async def main():
         MultiProxyAccessClient,
         ProxyClient,
         WeakSignalAccessClient,
+        WeakSignalProxyClient,
     )
 
     class Manager(BluetoothManager):
@@ -60,6 +61,7 @@ async def main():
         WeakSignalAccessClient,
         MultiProxyAccessClient,
         ProxyClient,
+        WeakSignalProxyClient,
     ):
         for alternate, expected in (
             ("free", ["primary", "fallback"]),
