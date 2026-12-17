@@ -17,6 +17,10 @@ async def async_setup(hass, config):
     return True
 
 
+async def async_update_options(hass, entry):
+    entry.runtime_data.apply_options()
+
+
 async def async_setup_entry(hass, entry):
     module = await hass.async_add_import_executor_job(
         importlib.import_module, f"{__name__}.coordinator"
@@ -25,6 +29,8 @@ async def async_setup_entry(hass, entry):
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.schedule_stagger()
+    entry.async_on_unload(entry.add_update_listener(async_update_options))
     return True
 
 

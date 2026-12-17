@@ -128,9 +128,17 @@ class EmptyStatusError(HomeAssistantError):
     """The knob acknowledged status without sending any usable fields."""
 
 
+def poll_interval(entry):
+    return entry.options.get("interval", entry.data["interval"])
+
+
+def domain_refresh_lock(hass):
+    return hass.data.setdefault(DOMAIN, {}).setdefault("refresh_lock", asyncio.Lock())
+
+
 class KnobCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry):
-        minutes = entry.data["interval"]
+        minutes = poll_interval(entry)
         super().__init__(
             hass,
             _LOGGER,
@@ -141,6 +149,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.profile = Profile(entry.data)
         self.firmware = None
         self.mutex = asyncio.Lock()
+        self.refresh_lock = domain_refresh_lock(hass)
         self.refresh_timeout = None
         self.pending = set()
         self.idle_lock = None
@@ -150,6 +159,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.events = deque(maxlen=100)
         self.cancel_check = None
         self.cancel_retry = None
+        self.cancel_stagger = None
         self.missed_refreshes = 0
 
     @property
@@ -222,9 +232,63 @@ class KnobCoordinator(DataUpdateCoordinator):
             self.hass, RETRY_REFRESH_SECONDS, self._retry_refresh
         )
 
+    def clear_stagger(self):
+        if self.cancel_stagger:
+            self.cancel_stagger()
+            self.cancel_stagger = None
+
+    async def _staggered_refresh(self, _now=None):
+        self.cancel_stagger = None
+        await self.async_refresh()
+
+    def schedule_stagger(self):
+        self.clear_stagger()
+        if self.update_interval is None:
+            return
+        entries = sorted(
+            (
+                entry
+                for entry in self.hass.config_entries.async_entries(DOMAIN)
+                if entry.disabled_by is None and poll_interval(entry) > 0
+            ),
+            key=lambda entry: entry.entry_id,
+        )
+        if len(entries) <= 1 or self.config_entry not in entries:
+            return
+        index = entries.index(self.config_entry)
+        interval_seconds = self.update_interval.total_seconds()
+        offset = interval_seconds * (index + 1) / len(entries)
+        if 0 < offset < interval_seconds:
+            self.cancel_stagger = async_call_later(
+                self.hass, offset, self._staggered_refresh
+            )
+
+    def apply_options(self):
+        minutes = poll_interval(self.config_entry)
+        interval = timedelta(minutes=minutes) if minutes else None
+        if interval == self.update_interval:
+            return
+        self.clear_stagger()
+        self.clear_retry()
+        self.update_interval = interval
+        if interval is None:
+            self._async_unsub_refresh()
+        elif self._listeners:
+            self._schedule_refresh()
+            self.schedule_stagger()
+
     async def _async_update_data(self):
+        self.clear_stagger()
+        previous = self.data
         try:
-            reports = await self.read_status()
+            if previous is None:
+                reports = await self.read_status()
+            else:
+                async with self.refresh_lock:
+                    if self.last_update_success and self.data is not previous:
+                        self.clear_retry()
+                        return self.data
+                    reports = await self.read_status()
         except HomeAssistantError as exc:
             if (
                 self.data is not None
@@ -278,6 +342,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                 if operation is None and was_available:
                     self.schedule_retry()
             raise
+        self.clear_stagger()
         self.clear_retry()
         self.async_set_updated_data(reports)
         return result
@@ -629,6 +694,7 @@ class KnobCoordinator(DataUpdateCoordinator):
     async def async_shutdown(self):
         if self.cancel_check:
             self.cancel_check()
+        self.clear_stagger()
         self.clear_retry()
         await self.close_idle()
         await super().async_shutdown()

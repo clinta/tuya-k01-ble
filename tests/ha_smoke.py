@@ -855,6 +855,142 @@ async def main():
                 "button", "press", {"entity_id": "button.desk_refresh"}, blocking=True
             )
             assert hass.states.get("lock.desk").state == "locked"
+
+            # OptionsFlow polling step updates update_interval live while
+            # preserving saved fingerprint names.
+            await call(DOMAIN, "rename", member=1, slot=0, name="Keep me")
+            poll_form = await menu("polling")
+            assert poll_form["step_id"] == "polling"
+            poll_done = await options.async_configure(
+                poll_form["flow_id"], {"interval": 45}
+            )
+            assert poll_done["type"] == "create_entry"
+            await hass.async_block_till_done()
+            assert runtime.update_interval == timedelta(minutes=45)
+            assert entry.options["fingerprints"]["0"]["name"] == "Keep me"
+            poll_form = await menu("polling")
+            await options.async_configure(poll_form["flow_id"], {"interval": 0})
+            await hass.async_block_till_done()
+            assert runtime.update_interval is None
+            assert entry.options["fingerprints"]["0"]["name"] == "Keep me"
+            await call(DOMAIN, "rename", member=1, slot=0, name="")
+
+            # Multi-entry: routine background refreshes serialize through the
+            # shared domain refresh_lock, stagger across the polling interval,
+            # and never block interactive commands on another lock.
+            other_profile = {
+                **PROFILE,
+                "address": "AA:BB:CC:DD:EE:01",
+                "device_id": "d" * 16,
+            }
+            poll_form = await menu("polling")
+            await options.async_configure(poll_form["flow_id"], {"interval": 30})
+            await hass.async_block_till_done()
+            form = await flow.async_init(DOMAIN, context={"source": "user"})
+            form = await flow.async_configure(
+                form["flow_id"], {"next_step_id": "manual"}
+            )
+            with patch.object(coordinator, "async_call_later") as stagger_later:
+                second_result = await flow.async_configure(
+                    form["flow_id"], {"name": "Hall", **other_profile, "interval": 30}
+                )
+                await hass.async_block_till_done()
+            second_entry = second_result["result"]
+            second_runtime = second_entry.runtime_data
+            assert runtime.refresh_lock is second_runtime.refresh_lock
+            assert runtime.refresh_lock is hass.data[DOMAIN]["refresh_lock"]
+            ordered = sorted([entry, second_entry], key=lambda e: e.entry_id)
+            if second_entry is ordered[0]:
+                assert stagger_later.call_count == 1
+                assert stagger_later.call_args.args[1] == 900.0
+            else:
+                assert stagger_later.call_count == 0
+                with patch.object(coordinator, "async_call_later") as first_later:
+                    runtime.schedule_stagger()
+                    assert first_later.call_count == 1
+                    assert first_later.call_args.args[1] == 900.0
+            runtime.clear_stagger()
+            second_runtime.clear_stagger()
+
+            active_sessions = 0
+            max_active_sessions = 0
+            first_started = asyncio.Event()
+            release_first = asyncio.Event()
+            hall_reads = 0
+
+            class MultiKnob(FakeKnob):
+                def __init__(self, profile, device, **kwargs):
+                    super().__init__(profile, device, **kwargs)
+                    self.addr = profile.address
+                    self.state = dict(FakeKnob.state)
+
+                async def initialize(self):
+                    pass
+
+                async def stop(self):
+                    pass
+
+                async def update(self):
+                    nonlocal active_sessions, max_active_sessions, hall_reads
+                    active_sessions += 1
+                    max_active_sessions = max(max_active_sessions, active_sessions)
+                    try:
+                        if self.addr == PROFILE["address"]:
+                            first_started.set()
+                            await release_first.wait()
+                        else:
+                            hall_reads += 1
+                        await super().update()
+                    finally:
+                        active_sessions -= 1
+
+            with patch("custom_components.k01_ble.coordinator.K01", MultiKnob):
+                t1 = asyncio.create_task(runtime.async_refresh())
+                await first_started.wait()
+                # Queue a background refresh on Hall behind Desk's refresh_lock.
+                t2 = asyncio.create_task(second_runtime.async_refresh())
+                await asyncio.sleep(0.02)
+                assert hall_reads == 0
+                # Interactive unlock on Hall must proceed immediately without
+                # waiting for Desk's background refresh.
+                async with asyncio.timeout(1):
+                    await hass.services.async_call(
+                        "lock",
+                        "unlock",
+                        {"entity_id": "lock.hall"},
+                        blocking=True,
+                    )
+                assert hass.states.get("lock.hall").state == "unlocked"
+                assert max_active_sessions == 2
+                reads_after_unlock = hall_reads
+                release_first.set()
+                await asyncio.gather(t1, t2)
+                # Hall's queued background refresh saw fresh data from the
+                # interactive unlock and skipped a redundant Bluetooth poll.
+                assert hall_reads == reads_after_unlock
+                await second_runtime.close_idle()
+
+            # Concurrent routine refreshes without an intervening command must
+            # strictly serialize (never overlap).
+            first_started.clear()
+            release_first.clear()
+            hall_reads = 0
+            max_active_sessions = 0
+            with patch("custom_components.k01_ble.coordinator.K01", MultiKnob):
+                t1 = asyncio.create_task(runtime.async_refresh())
+                await first_started.wait()
+                t2 = asyncio.create_task(second_runtime.async_refresh())
+                await asyncio.sleep(0.02)
+                assert hall_reads == 0
+                release_first.set()
+                await asyncio.gather(t1, t2)
+                assert hall_reads == 1 and max_active_sessions == 1
+
+            assert await hass.config_entries.async_remove(second_entry.entry_id)
+            poll_form = await menu("polling")
+            await options.async_configure(poll_form["flow_id"], {"interval": 0})
+            await hass.async_block_till_done()
+
             await call("lock", "lock")
             assert FakeKnob.active
             assert await hass.config_entries.async_unload(entry.entry_id)

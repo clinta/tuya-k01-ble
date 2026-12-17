@@ -190,7 +190,12 @@ authentication, and confirmation.
 When at least two proxies are available, status refreshes and non-access
 commands (such as Lock, enabling auto-lock, and settings) rotate across free
 proxies, allowing up to eight seconds per connection attempt on strong links or
-eleven seconds when the strongest signal is −80 dBm or weaker. If a scheduled
+eleven seconds when the strongest signal is −80 dBm or weaker. Routine
+background refreshes are serialized across all configured K01 locks and
+staggered across the polling interval after startup so multiple locks do not
+contend for the same Bluetooth proxies at once. Interactive commands stay
+outside that shared refresh lock so user lock and unlock actions remain
+immediate. If a scheduled
 refresh fails to connect once while polling is enabled, the integration keeps
 the previous state and schedules one retry in 90 seconds; a second consecutive
 miss marks the lock unavailable until the next polling interval. A non-access
@@ -242,6 +247,9 @@ integration entry.
   the previous window. Permanent access removes any schedule. The knob
   does not expose the current window or a reliable enabled flag.
 - **Delete fingerprint** permanently removes only the selected slot.
+- **Change poll interval** updates the background polling interval in minutes
+  (`0` for manual refresh only) without restarting Home Assistant or changing
+  saved fingerprint names.
 
 Home Assistant stores names per integration entry, slot and member. It does
 not read Smart Life or CLI labels. A successful list sync drops names for

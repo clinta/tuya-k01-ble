@@ -43,10 +43,11 @@
   "options": {
     "step": {
       "init": {
-        "title": "Members and fingerprints",
+        "title": "Configure lock",
         "menu_options": {
           "manage": "View fingerprints and manage access",
-          "enroll": "Enroll a fingerprint"
+          "enroll": "Enroll a fingerprint",
+          "polling": "Change poll interval"
         }
       },
       "manage": {
@@ -74,6 +75,13 @@
           "member": "Member ID",
           "name": "Fingerprint name, e.g. Sam — left thumb",
           "confirm": "I understand this can grant permanent access"
+        }
+      },
+      "polling": {
+        "title": "Poll interval",
+        "description": "How often Home Assistant reads status over Bluetooth in the background. Set to 0 for manual refresh only.",
+        "data": {
+          "interval": "Poll interval in minutes"
         }
       }
     },

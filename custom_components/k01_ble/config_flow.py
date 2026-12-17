@@ -93,7 +93,9 @@ class MemberOptions(OptionsFlow):
     """Use the same admin actions as Developer Tools for the selected lock."""
 
     async def async_step_init(self, user_input=None):
-        return self.async_show_menu(step_id="init", menu_options=["manage", "enroll"])
+        return self.async_show_menu(
+            step_id="init", menu_options=["manage", "enroll", "polling"]
+        )
 
     async def call(self, action, **data):
         entity_id = er.async_get(self.hass).async_get_entity_id(
@@ -245,6 +247,29 @@ class MemberOptions(OptionsFlow):
                     ),
                     vol.Optional("name"): str,
                     vol.Required("confirm", default=False): bool,
+                }
+            ),
+        )
+
+    async def async_step_polling(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(
+                title="",
+                data={
+                    **self.config_entry.options,
+                    "interval": user_input["interval"],
+                },
+            )
+        current = self.config_entry.options.get(
+            "interval", self.config_entry.data["interval"]
+        )
+        return self.async_show_form(
+            step_id="polling",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("interval", default=current): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=1440)
+                    ),
                 }
             ),
         )
