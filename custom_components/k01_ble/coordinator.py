@@ -523,7 +523,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                     # Writes may defer unrelated settings until the idle period.
                     if key is not None:
                         prior = dict(self.data or {})
-                        if fresh or key == "auto_lock":
+                        if fresh or (key == "auto_lock" and result is not False):
                             prior.pop("unlocked", None)
                         reports = {**prior, **reports}
                     self.cancel_idle = async_call_later(
@@ -613,10 +613,38 @@ class KnobCoordinator(DataUpdateCoordinator):
         description = "Unlock" if action == "unlock" else "Disabling auto-lock"
         attempted = False
 
+        async def wait_for_motor(lock, reports, changed):
+            if (
+                key != "auto_lock"
+                or "unlocked" in reports
+                or "unlocked" not in self.profile.status_fields
+                or not lock.connected
+            ):
+                return
+            remaining = (
+                PRE_WRITE_WAIT
+                if deadline is None
+                else min(
+                    PRE_WRITE_WAIT,
+                    deadline - asyncio.get_running_loop().time() - 0.5,
+                )
+            )
+            if remaining <= 0:
+                return
+            changed.clear()
+            try:
+                async with asyncio.timeout(remaining):
+                    while "unlocked" not in reports:
+                        await changed.wait()
+                        changed.clear()
+            except TimeoutError:
+                pass
+
         async def write(lock, reports, changed):
             nonlocal attempted
             if reports.get(key) == target:
-                return
+                await wait_for_motor(lock, reports, changed)
+                return False
             changed.clear()
             if deadline is not None:
                 if (key, not target) in self.pending:
@@ -627,6 +655,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                     raise HomeAssistantError(f"{description} expired before sending")
             attempted = True
             sent = False
+            if key == "auto_lock":
+                reports.pop("unlocked", None)
             try:
                 async with asyncio.timeout(WRITE_TIMEOUT):
                     await lock.command(action, value)
@@ -643,6 +673,8 @@ class KnobCoordinator(DataUpdateCoordinator):
                         "No motor report from this K01. Check the physical lock."
                     ) from exc
                 raise
+            await wait_for_motor(lock, reports, changed)
+            return True
 
         try:
             async with asyncio.timeout_at(deadline):

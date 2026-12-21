@@ -199,6 +199,86 @@ async def main():
             with patch.object(FakeKnob, "command") as no_op:
                 await runtime.set_value("auto-lock", "on", "auto_lock", True)
                 no_op.assert_not_awaited()
+
+            # No-op auto-lock on a reused connection keeps known motor state
+            # without flashing unknown when the pre-read omits DP 47.
+            observed = []
+
+            def record_lock(event):
+                if event.data.get("entity_id") == "lock.desk":
+                    observed.append(event.data["new_state"].state)
+
+            unsub_lock = hass.bus.async_listen("state_changed", record_lock)
+            try:
+
+                async def auto_lock_only(knob):
+                    knob.report([SimpleNamespace(id=33, value=True)])
+
+                with (
+                    patch.object(coordinator, "PRE_WRITE_WAIT", 0.02),
+                    patch.object(FakeKnob, "update", auto_lock_only),
+                    patch.object(FakeKnob, "command") as no_op,
+                ):
+                    await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                    no_op.assert_not_awaited()
+                await hass.async_block_till_done()
+                assert hass.states.get("lock.desk").state == "locked"
+                assert observed == [], observed
+
+                # On a fresh connection where DP 47 arrives shortly after DP 33,
+                # both a no-op and real auto-lock toggles avoid an unknown flash.
+                await runtime.close_idle()
+                loop = asyncio.get_running_loop()
+
+                async def staggered_status(knob):
+                    knob.report([SimpleNamespace(id=33, value=True)])
+                    loop.call_later(
+                        0.01,
+                        lambda: (
+                            knob.report
+                            and knob.report([SimpleNamespace(id=47, value=False)])
+                        ),
+                    )
+
+                with (
+                    patch.object(coordinator, "PRE_WRITE_WAIT", 0.1),
+                    patch.object(FakeKnob, "update", staggered_status),
+                    patch.object(FakeKnob, "command") as no_op,
+                ):
+                    await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                    no_op.assert_not_awaited()
+                await hass.async_block_till_done()
+                assert hass.states.get("lock.desk").state == "locked"
+                assert observed == [], observed
+
+                async def staggered_auto_lock(knob, action, value):
+                    assert action == "auto-lock"
+                    enabled = value == "on"
+                    knob.report([SimpleNamespace(id=33, value=enabled)])
+                    loop.call_later(
+                        0.01,
+                        lambda: (
+                            knob.report
+                            and knob.report([SimpleNamespace(id=47, value=not enabled)])
+                        ),
+                    )
+
+                with (
+                    patch.object(coordinator, "PRE_WRITE_WAIT", 0.1),
+                    patch.object(
+                        FakeKnob,
+                        "command",
+                        autospec=True,
+                        side_effect=staggered_auto_lock,
+                    ),
+                ):
+                    await runtime.set_value("auto-lock", "off", "auto_lock", False)
+                    await runtime.set_value("auto-lock", "on", "auto_lock", True)
+                await hass.async_block_till_done()
+                assert observed == ["unlocked", "locked"], observed
+                assert hass.states.get("lock.desk").state == "locked"
+            finally:
+                unsub_lock()
             await runtime.close_idle()
 
             with (
