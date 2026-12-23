@@ -185,7 +185,7 @@ Assistant picks a weak proxy with two or fewer active proxies), and 7 seconds
 with a single weak proxy. The estimate uses existing Bluetooth advertisements.
 It adds no polling. Home Assistant ranks the adapters and proxies again
 on retry. Connection attempts prefer proxies that heard the lock within
-30 seconds over stale advertisements, temporarily cool down recently timed-out
+60 seconds over stale advertisements, temporarily cool down recently timed-out
 proxies for 20 seconds per lock (with immediate fallback if no other proxy is
 free), and try each free proxy before repeating one.
 If earlier failures pushed the strongest proxy down the list, the first

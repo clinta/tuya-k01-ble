@@ -24,7 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
 ACCESS_CONFIRM_TIMEOUT = 6
 WEAK_SIGNAL_DBM = -80
-FRESH_ADV_SECONDS = 30
+FRESH_ADV_SECONDS = 60
 FAILED_PROXY_COOLDOWN = 20
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
@@ -304,6 +304,14 @@ class ProxyClient(BleakClientWithServiceCache):
                     pick = "strongest_rescue"
             elif self._avoid_proxies and not self._tried_proxies and pick == "ha_score":
                 pick = "avoid_redirect"
+        else:
+            paths = manager.async_scanner_devices_by_address(ble_device.address, True)
+            free = available_proxies(paths)
+            now = monotonic()
+            if not _is_fresh(scanner, ble_device.address, now) and fresh_proxies(
+                paths, ble_device.address, free, now
+            ):
+                return None
         backend = super()._async_get_backend_for_ble_device(
             manager, scanner, ble_device
         )
