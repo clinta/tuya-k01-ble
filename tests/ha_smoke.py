@@ -860,7 +860,9 @@ async def main():
                 assert runtime.last_update_success
 
             # Unconfirmed auto-lock disable passes the failed proxy to recovery
-            # attempt 1 (and clears avoid_proxies on recovery attempt 2).
+            # attempt 1 (and clears avoid_proxies on recovery attempt 2). Also
+            # verify proxy attribution works when BLE connects during update(),
+            # and survives across a reused idle connection.
             seen_avoid = []
             real_session = runtime.session
 
@@ -868,25 +870,30 @@ async def main():
                 seen_avoid.append((kwargs.get("request"), kwargs.get("avoid_proxies")))
                 return await real_session(*args, **kwargs)
 
-            orig_init = FakeKnob.initialize
-
-            async def record_proxy_init(knob):
-                await orig_init(knob)
+            async def record_proxy_update(knob):
                 trace = coordinator._SESSION_TRACE.get()
-                if trace is not None and trace.kind == "auto-lock=off":
+                if trace is not None and trace.kind in ("refresh", "auto-lock=off"):
                     trace.proxy_source = "bedroom_left"
-                    trace.proxy_name = "master-bedroom-left-light"
+                    trace.proxy_name = "master-bedroom-left-light (bedroom_left)"
+                if trace is not None and trace.kind == "refresh":
+                    await update(knob)
 
             commands.clear()
+            with (
+                patch.object(FakeKnob, "update", record_proxy_update),
+            ):
+                await runtime.execute()
+            assert runtime.idle_lock.proxy_source == "bedroom_left"
+            assert runtime.idle_lock.proxy_name == "master-bedroom-left-light (bedroom_left)"
+
             with (
                 patch.object(coordinator, "UNLOCK_TIMEOUT", 0.03),
                 patch.object(coordinator, "RESTORE_TIMEOUT", 0.03),
                 patch.object(coordinator, "RESTORE_BACKOFF", 0),
                 patch.object(coordinator, "PRE_WRITE_WAIT", 0.01),
                 patch.object(runtime, "session", side_effect=spy_session),
-                patch.object(FakeKnob, "initialize", record_proxy_init),
                 patch.object(FakeKnob, "command", lost_ack),
-                patch.object(FakeKnob, "update", return_value=None),
+                patch.object(FakeKnob, "update", record_proxy_update),
                 patch.object(persistent_notification, "async_create"),
             ):
                 try:

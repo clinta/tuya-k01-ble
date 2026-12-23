@@ -378,7 +378,7 @@ class ProxyClient(BleakClientWithServiceCache):
                 proxy = selected.get("name") or selected.get("source") or "unknown"
                 source = selected.get("source")
                 proxy_label = (
-                    f"{proxy} ({source})" if source and source != proxy else proxy
+                    f"{proxy} ({source})" if source and source not in proxy else proxy
                 )
                 boost = (
                     f", boosted from {self.attempt_timeout:.2f}s"
@@ -922,16 +922,17 @@ class KnobCoordinator(DataUpdateCoordinator):
                 async with asyncio.timeout_at(setup_deadline):
                     if fresh:
                         await lock.initialize()
-                        if trace.proxy_source is None:
-                            details = getattr(device, "details", None)
-                            if isinstance(details, dict) and details.get("source"):
-                                trace.proxy_source = details["source"]
-                        lock.proxy_name = trace.proxy_name
-                        lock.proxy_source = trace.proxy_source
-                        lock.proxy_rssi = trace.proxy_rssi
                     if read_status:
                         await lock.update()
                         self.firmware = lock.device_version
+                if fresh and trace.proxy_source is None:
+                    details = getattr(device, "details", None)
+                    if isinstance(details, dict) and details.get("source"):
+                        trace.proxy_source = details["source"]
+                if trace.proxy_name or trace.proxy_source:
+                    lock.proxy_name = trace.proxy_name
+                    lock.proxy_source = trace.proxy_source
+                    lock.proxy_rssi = trace.proxy_rssi
                 if deadline is not None and loop.time() >= deadline:
                     raise TimeoutError()
                 phase = "status report"
@@ -1036,6 +1037,10 @@ class KnobCoordinator(DataUpdateCoordinator):
                     ) from exc
             finally:
                 _SESSION_TRACE.reset(trace_token)
+                if trace.proxy_name or trace.proxy_source:
+                    lock.proxy_name = trace.proxy_name
+                    lock.proxy_source = trace.proxy_source
+                    lock.proxy_rssi = trace.proxy_rssi
                 unregister()
                 if self.idle_lock is lock:
                     lock._phase_callback = None
