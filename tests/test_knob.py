@@ -296,3 +296,90 @@ class KnobTests(unittest.IsolatedAsyncioTestCase):
         self.lock.replies.put_nowait((3, bytes.fromhex("00000002ff0000")))
         with self.assertRaisesRegex(ValueError, "rejected"):
             await self.lock.schedule(2, 10, 20, {1: (2, True)})
+
+    async def test_access_send_enforces_boundary_without_reconnect(self):
+        phases = []
+        self.lock._phase_callback = lambda event, **details: phases.append(
+            (event, details)
+        )
+        self.lock._ensure_connected = AsyncMock(
+            side_effect=AssertionError("access_send must not reconnect")
+        )
+        on_send = Mock()
+
+        # Disconnected link fails before sending and never tries to reconnect.
+        with (
+            self.lock.access_send(asyncio.get_running_loop().time() + 1, on_send),
+            self.assertRaises(BleakError),
+        ):
+            await self.lock.command("auto-lock", "off")
+        self.lock._ensure_connected.assert_not_awaited()
+        on_send.assert_not_called()
+
+        # Setup connected + paired lock.
+        client = AsyncMock(is_connected=True)
+        self.lock._client = client
+        self.lock._is_paired = True
+        self.lock._session_key = bytes(range(16))
+        self.lock._characteristic_write = "write-uuid"
+
+        # Expired deadline while waiting on _operation_lock aborts before on_send
+        # and does not leak the lock.
+        await self.lock._operation_lock.acquire()
+        try:
+            with (
+                self.lock.access_send(
+                    asyncio.get_running_loop().time() + 0.02, on_send
+                ),
+                self.assertRaises(TimeoutError),
+            ):
+                await self.lock.command("auto-lock", "off")
+        finally:
+            self.lock._operation_lock.release()
+        self.assertFalse(self.lock._operation_lock.locked())
+        on_send.assert_not_called()
+        client.write_gatt_char.assert_not_awaited()
+
+        # Already-expired deadline before GATT write aborts cleanly.
+        with (
+            self.lock.access_send(asyncio.get_running_loop().time() - 0.01, on_send),
+            self.assertRaises(TimeoutError),
+        ):
+            await self.lock.command("auto-lock", "off")
+        on_send.assert_not_called()
+        client.write_gatt_char.assert_not_awaited()
+
+        # Successful send invokes on_send before write_gatt_char and emits tx/ack.
+        order = []
+
+        def mark_send():
+            order.append("on_send")
+
+        async def fake_write(*args):
+            order.append("write")
+            for fut in list(self.lock._input_expected_responses.values()):
+                if not fut.done():
+                    fut.set_result(True)
+
+        client.write_gatt_char.side_effect = fake_write
+        with self.lock.access_send(asyncio.get_running_loop().time() + 1, mark_send):
+            await self.lock.command("auto-lock", "off")
+        self.assertEqual(order[:2], ["on_send", "write"])
+        names = [event for event, _ in phases]
+        self.assertIn("tx", names)
+        self.assertIn("ack", names)
+
+        # Unacknowledged access command raises TimeoutError.
+        with (
+            patch.object(
+                self.lock, "_send_packet_while_connected", AsyncMock(return_value=False)
+            ),
+            self.lock.access_send(asyncio.get_running_loop().time() + 1, on_send),
+            self.assertRaises(TimeoutError),
+        ):
+            await self.lock.command("auto-lock", "off")
+
+        # Unexpected disconnect emits a phase event.
+        self.lock._disconnected(client)
+        self.assertEqual(phases[-1][0], "disconnected")
+        self.assertFalse(phases[-1][1]["expected"])

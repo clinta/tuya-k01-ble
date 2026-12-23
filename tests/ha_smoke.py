@@ -787,6 +787,119 @@ async def main():
             assert hass.states.get("switch.desk_auto_lock").state == "unknown"
             await runtime.async_refresh()
 
+            # A late-connecting access write that transmits before UNLOCK_TIMEOUT
+            # gets a bounded confirmation grace instead of being cancelled mid-write.
+            await runtime.close_idle()
+
+            async def slow_setup_update(knob):
+                await asyncio.sleep(0.05)
+                await update(knob)
+
+            async def delayed_confirm_command(knob, action, value):
+                await asyncio.sleep(0.05)
+                knob.state[33] = value == "on"
+                knob.report([SimpleNamespace(id=33, value=value == "on")])
+
+            with (
+                patch.object(coordinator, "UNLOCK_TIMEOUT", 0.08),
+                patch.object(FakeKnob, "update", slow_setup_update),
+                patch.object(FakeKnob, "command", delayed_confirm_command),
+            ):
+                await runtime.set_value(*disable)
+            assert runtime.data["auto_lock"] is False
+            assert hass.states.get("switch.desk_auto_lock").state == "off"
+            await runtime.set_value(*enable)
+            await runtime.close_idle()
+
+            # When K01.access_send aborts before on_send (deadline expired or
+            # link disconnected), treat the access write as unsent (no recovery).
+            from contextlib import contextmanager
+
+            from bleak.exc import BleakError
+
+            class GatedKnob(FakeKnob):
+                mode = "expire"
+
+                @contextmanager
+                def access_send(self, deadline, on_send=None):
+                    self._gate = (deadline, on_send)
+                    try:
+                        yield
+                    finally:
+                        self._gate = None
+
+                async def command(self, action, value):
+                    if self.mode == "expire":
+                        deadline, _ = self._gate
+                        async with asyncio.timeout_at(deadline):
+                            await stall()
+                    if self.mode == "disconnect":
+                        raise BleakError("dropped before tx")
+                    await super().command(action, value)
+
+            with patch("custom_components.k01_ble.coordinator.K01", GatedKnob):
+                GatedKnob.mode = "expire"
+                with patch.object(coordinator, "UNLOCK_TIMEOUT", 0.04):
+                    try:
+                        await runtime.set_value(*disable)
+                    except HomeAssistantError as exc:
+                        assert "expired before sending" in str(exc), exc
+                    else:
+                        raise AssertionError("Expected pre-send expiry")
+                assert hass.states.get("switch.desk_auto_lock").state == "on"
+                assert runtime.last_update_success
+
+                GatedKnob.mode = "disconnect"
+                try:
+                    await runtime.set_value(*disable)
+                except coordinator.BluetoothSetupError as exc:
+                    assert "disconnected before sending" in str(exc), exc
+                else:
+                    raise AssertionError("Expected pre-send disconnect")
+                assert hass.states.get("switch.desk_auto_lock").state == "on"
+                assert runtime.last_update_success
+
+            # Unconfirmed auto-lock disable passes the failed proxy to recovery
+            # attempt 1 (and clears avoid_proxies on recovery attempt 2).
+            seen_avoid = []
+            real_session = runtime.session
+
+            async def spy_session(*args, **kwargs):
+                seen_avoid.append((kwargs.get("request"), kwargs.get("avoid_proxies")))
+                return await real_session(*args, **kwargs)
+
+            orig_init = FakeKnob.initialize
+
+            async def record_proxy_init(knob):
+                await orig_init(knob)
+                trace = coordinator._SESSION_TRACE.get()
+                if trace is not None and trace.kind == "auto-lock=off":
+                    trace.proxy_source = "bedroom_left"
+                    trace.proxy_name = "master-bedroom-left-light"
+
+            commands.clear()
+            with (
+                patch.object(coordinator, "UNLOCK_TIMEOUT", 0.03),
+                patch.object(coordinator, "RESTORE_TIMEOUT", 0.03),
+                patch.object(coordinator, "RESTORE_BACKOFF", 0),
+                patch.object(coordinator, "PRE_WRITE_WAIT", 0.01),
+                patch.object(runtime, "session", side_effect=spy_session),
+                patch.object(FakeKnob, "initialize", record_proxy_init),
+                patch.object(FakeKnob, "command", lost_ack),
+                patch.object(FakeKnob, "update", return_value=None),
+                patch.object(persistent_notification, "async_create"),
+            ):
+                try:
+                    await runtime.set_value(*disable)
+                except HomeAssistantError:
+                    pass
+            assert seen_avoid == [
+                (("auto_lock", False), frozenset()),
+                (("auto_lock", True), frozenset({"bedroom_left"})),
+                (("auto_lock", True), frozenset()),
+            ], seen_avoid
+            await runtime.async_refresh()
+
             for entity, service, args, expected in (
                 ("switch.desk_auto_lock", "turn_off", {}, "off"),
                 ("switch.desk_do_not_disturb", "turn_on", {}, "on"),
@@ -922,7 +1035,6 @@ async def main():
             ] == 2
             await call(DOMAIN, "revoke", member=2, slot=2, confirm=True)
             assert FakeKnob.writes[-1] == ("revoke", 2, 2)
-            from bleak.exc import BleakError
 
             with patch.object(FakeKnob, "command", side_effect=BleakError()) as write:
                 try:

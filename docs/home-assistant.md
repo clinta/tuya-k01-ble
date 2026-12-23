@@ -170,10 +170,16 @@ press **Unlock** within 12 seconds to use the authenticated connection.
 The automatic relock check can also reuse the connection and releases it
 when finished. Longer auto-lock delays require a new connection.
 
-Unlock and disabling auto-lock expire after 10 seconds, including time
-queued behind other work. Duplicate commands in progress are rejected.
-Different knobs can connect independently. For Unlock and disabling
-auto-lock, a Bluetooth connection attempt normally gets 3.25 seconds.
+Unlock and disabling auto-lock expire after 10 seconds if the write has
+not yet been sent, including time queued behind other work. Once GATT
+transmission begins on an authenticated link before that deadline, the
+integration allows a bounded 6-second confirmation window for the command
+acknowledgement and matching lock report rather than cancelling mid-write;
+it never reconnects to initiate an expired access write. Duplicate commands
+in progress are rejected. Different knobs can connect independently. For
+Unlock and disabling auto-lock, a Bluetooth connection attempt normally
+gets 3.25 seconds, or up to 4.9 seconds when Home Assistant selects a
+proxy whose signal is −80 dBm or weaker (bounded by the remaining deadline).
 If the strongest available signal is −80 dBm or weaker and at least two
 proxies can connect, the integration allows 4.9 seconds per attempt so
 each proxy has time to connect. With fewer free proxies and a weak signal,
@@ -184,14 +190,12 @@ If earlier failures pushed the strongest proxy down the list, the first
 retry gives it a chance when it has heard the knob within ten seconds,
 has a free slot and is not already trying to connect. This preference
 applies only to this knob's connection.
-The ten-second deadline covers the queue, connection attempts,
-authentication, and confirmation.
 
 When at least two proxies are available, status refreshes and non-access
 commands (such as Lock, enabling auto-lock, and settings) rotate across free
 proxies, allowing up to eight seconds per connection attempt on strong links or
-eleven seconds when the strongest signal is −80 dBm or weaker. Routine
-background refreshes are serialized across all configured K01 locks and
+eleven seconds when the strongest signal or chosen proxy is −80 dBm or weaker.
+Routine background refreshes are serialized across all configured K01 locks and
 staggered across the polling interval after startup so multiple locks do not
 contend for the same Bluetooth proxies at once. Interactive commands stay
 outside that shared refresh lock so user lock and unlock actions remain
@@ -213,7 +217,9 @@ physical lock and refresh before retrying.
 
 If disabling auto-lock may have reached the knob but cannot be confirmed,
 the integration tries to turn auto-lock back on and reports the failed
-disable. A failure before the write skips that recovery. In temporary
+disable. The first recovery attempt prefers a different free proxy than the
+one whose operation was interrupted, falling back immediately if no other
+free proxy is available. A failure before the write skips that recovery. In temporary
 access scripts, let a failed `switch.turn_off` stop the script. After a
 successful disable, the script must still turn auto-lock back on when
 access ends.
@@ -223,6 +229,10 @@ limited to 30 seconds, with a two-second pause. If neither confirms the
 setting, Home Assistant raises a persistent notification. Check the knob
 and turn auto-lock on again. A confirmed enable clears that alert. The
 integration never retries a sent unlock or disable command.
+
+Enable debug logging for `custom_components.k01_ble` to record candidate
+proxy routes, per-attempt connection outcomes, GATT/authentication/command
+phase timings, and disconnect completion durations.
 
 Close Smart Life and avoid concurrent CLI sessions if connections fail.
 Shorter polling intervals increase battery use.

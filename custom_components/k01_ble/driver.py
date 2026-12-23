@@ -4,6 +4,7 @@ import re
 import sqlite3
 import struct
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 from bleak.exc import BleakError
@@ -41,6 +42,17 @@ class K01(TuyaBLEDevice):
         self.log_error = None
         self.clock_sent = asyncio.Event()
         self.clock_time = None
+        self._send_options = None
+
+    @contextmanager
+    def access_send(self, deadline, on_send=None):
+        """Enforce a pre-send deadline without reconnecting during an access write."""
+        previous = self._send_options
+        self._send_options = (deadline, on_send)
+        try:
+            yield
+        finally:
+            self._send_options = previous
 
     @property
     def connected(self):
@@ -225,6 +237,21 @@ class K01(TuyaBLEDevice):
             }[action]
             raw = number.to_bytes(4 if kind == 2 else 1, "big")
             payload = bytes([0, 0, 0, 0, 1, dp, kind, 0, len(raw)]) + raw
+        if self._send_options is not None:
+            deadline, on_send = self._send_options
+            if not self.connected:
+                raise BleakError("K01 disconnected before sending")
+            ok = await self._send_packet_while_connected(
+                TuyaBLECode.FUN_SENDER_DPS_V4,
+                payload,
+                0,
+                True,
+                deadline=deadline,
+                on_send=on_send,
+            )
+            if not ok:
+                raise TimeoutError("Timed out waiting for K01 command acknowledgement")
+            return
         await self._send_packet(TuyaBLECode.FUN_SENDER_DPS_V4, payload)
 
 

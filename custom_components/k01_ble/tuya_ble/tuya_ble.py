@@ -299,6 +299,11 @@ class TuyaBLEDevice:
         # device. HA skips advertisement callbacks when only the RSSI changed,
         # so the callback alone can miss a repeated (identical) advertisement.
         self._last_seen_provider: Callable[[], float | None] | None = None
+        self._phase_callback: Callable[..., None] | None = None
+
+    def _emit_phase(self, event: str, **details: object) -> None:
+        if self._phase_callback is not None:
+            self._phase_callback(event, **details)
 
     def set_last_seen_provider(
         self, provider: Callable[[], float | None] | None
@@ -616,6 +621,7 @@ class TuyaBLEDevice:
     def _disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Disconnected callback."""
         self._is_paired = False
+        self._emit_phase("disconnected", expected=self._expected_disconnect)
         self._fire_disconnected_callbacks()
         if self._expected_disconnect:
             _LOGGER.debug(
@@ -729,6 +735,7 @@ class TuyaBLEDevice:
                 return
             # Serialize this device only. Home Assistant allocates proxy slots
             # independently, and another knob may be retrying for many seconds.
+            connect_started = time.monotonic()
             client = await establish_connection(
                 self.client_class,
                 self._ble_device,
@@ -741,24 +748,46 @@ class TuyaBLEDevice:
             if not client.is_connected:
                 raise BleakNotFoundError()
             self._select_characteristics(client)
+            self._emit_phase(
+                "gatt_open",
+                duration=time.monotonic() - connect_started,
+                channel="fd50" if self._uses_fd50_channel else "legacy",
+            )
+            notify_started = time.monotonic()
             await client.start_notify(
                 self._characteristic_notify,
                 self._notification_handler,
                 bluez={"use_start_notify": True},
             )
-            if not await self._send_packet_while_connected(
+            self._emit_phase("notify", duration=time.monotonic() - notify_started)
+            info_started = time.monotonic()
+            info_ok = await self._send_packet_while_connected(
                 TuyaBLECode.FUN_SENDER_DEVICE_INFO,
                 b"\x00\xf3" if self._uses_fd50_channel else b"",
                 0,
                 True,
-            ):
+            )
+            self._emit_phase(
+                "device_info",
+                duration=time.monotonic() - info_started,
+                ok=info_ok,
+                fw=self._device_version,
+            )
+            if not info_ok:
                 raise TuyaBLEDeviceError("Device information request failed")
-            if not await self._send_packet_while_connected(
+            pair_started = time.monotonic()
+            pair_ok = await self._send_packet_while_connected(
                 TuyaBLECode.FUN_SENDER_PAIR,
                 self._build_pairing_request(),
                 0,
                 True,
-            ):
+            )
+            self._emit_phase(
+                "pair",
+                duration=time.monotonic() - pair_started,
+                ok=pair_ok,
+            )
+            if not pair_ok:
                 raise TuyaBLEDeviceError("Pairing request failed")
 
         if self._client:
@@ -942,6 +971,9 @@ class TuyaBLEDevice:
         data: bytes,
         response_to: int,
         wait_for_response: bool,
+        *,
+        deadline: float | None = None,
+        on_send: Callable[[], None] | None = None,
         # retry: int | None = None
     ) -> bool:
         """Send packet to device and optional read response."""
@@ -950,10 +982,26 @@ class TuyaBLEDevice:
         # response - so two overlapping commands (e.g. a fast double lock
         # press) could interleave their response tracking and corrupt the
         # shared reassembly state. Now covers the full send-and-wait cycle.
-        async with self._operation_lock:
+        acquired = False
+        try:
+            if deadline is not None:
+                async with asyncio.timeout_at(deadline):
+                    await self._operation_lock.acquire()
+                    acquired = True
+            else:
+                await self._operation_lock.acquire()
+                acquired = True
             return await self._send_packet_while_connected_locked(
-                code, data, response_to, wait_for_response
+                code,
+                data,
+                response_to,
+                wait_for_response,
+                deadline=deadline,
+                on_send=on_send,
             )
+        finally:
+            if acquired:
+                self._operation_lock.release()
 
     async def _send_packet_while_connected_locked(
         self,
@@ -961,7 +1009,20 @@ class TuyaBLEDevice:
         data: bytes,
         response_to: int,
         wait_for_response: bool,
+        *,
+        deadline: float | None = None,
+        on_send: Callable[[], None] | None = None,
     ) -> bool:
+        if deadline is not None:
+            if (
+                self._expected_disconnect
+                or not self._client
+                or not self._client.is_connected
+                or not self._is_paired
+            ):
+                raise BleakError("K01 disconnected before sending")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError()
         result = True
         future: asyncio.Future | None = None
         seq_num = await self._get_seq_num()
@@ -987,6 +1048,25 @@ class TuyaBLEDevice:
         try:
             packets: list[bytes] = self._build_packets(
                 seq_num, code, data, response_to)
+            if deadline is not None:
+                if (
+                    self._expected_disconnect
+                    or not self._client
+                    or not self._client.is_connected
+                    or not self._is_paired
+                ):
+                    raise BleakError("K01 disconnected before sending")
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError()
+            tx_started = time.monotonic()
+            if on_send is not None:
+                on_send()
+            self._emit_phase(
+                "tx",
+                code=code.name,
+                seq=seq_num,
+                packets=len(packets),
+            )
             await self._int_send_packet_while_connected(packets)
             if future:
                 try:
@@ -998,6 +1078,13 @@ class TuyaBLEDevice:
                         self.rssi,
                     )
                     result = False
+                self._emit_phase(
+                    "ack",
+                    code=code.name,
+                    seq=seq_num,
+                    ok=result,
+                    duration=time.monotonic() - tx_started,
+                )
             return result
         finally:
             if future is not None:

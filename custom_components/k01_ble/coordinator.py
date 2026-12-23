@@ -3,6 +3,8 @@
 import asyncio
 import logging
 from collections import deque
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 
@@ -20,6 +22,7 @@ from .tuya_ble.exceptions import TuyaBLEError
 
 _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
+ACCESS_CONFIRM_TIMEOUT = 6
 WEAK_SIGNAL_DBM = -80
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
@@ -29,6 +32,164 @@ RESTORE_TIMEOUT = 30
 RESTORE_BACKOFF = 2
 REFRESH_GRACE = 0.5
 RETRY_REFRESH_SECONDS = 90
+SLOW_DISCONNECT_SECONDS = 3.0
+
+
+@dataclass
+class SessionTrace:
+    """Per-session routing context and phase-timing telemetry."""
+
+    title: str
+    kind: str
+    access: bool = False
+    deadline: float | None = None
+    avoid_proxies: frozenset[str] = frozenset()
+    started: float = field(default_factory=monotonic)
+    queue_wait: float = 0.0
+    reused: bool = False
+    proxy_name: str | None = None
+    proxy_source: str | None = None
+    proxy_rssi: int | None = None
+    attempts: int = 0
+    phases: list[str] = field(default_factory=list)
+
+    def on_phase(self, event: str, **details: object) -> None:
+        elapsed = monotonic() - self.started
+        duration = details.get("duration")
+        if event == "gatt_open":
+            self.phases.append(f"gatt={duration:.2f}s")
+            _LOGGER.debug(
+                "%s: K01 phase gatt_open +%.2fs (%.2fs, channel=%s, proxy=%s)",
+                self.title,
+                elapsed,
+                duration,
+                details.get("channel"),
+                self.proxy_name or self.proxy_source or "local",
+            )
+        elif event == "notify":
+            self.phases.append(f"notify={duration:.2f}s")
+            _LOGGER.debug(
+                "%s: K01 phase notify +%.2fs (%.2fs)",
+                self.title,
+                elapsed,
+                duration,
+            )
+        elif event == "device_info":
+            self.phases.append(f"info={duration:.2f}s")
+            _LOGGER.debug(
+                "%s: K01 phase device_info +%.2fs (%.2fs, ok=%s, fw=%s)",
+                self.title,
+                elapsed,
+                duration,
+                details.get("ok"),
+                details.get("fw"),
+            )
+        elif event == "pair":
+            self.phases.append(f"pair={duration:.2f}s")
+            _LOGGER.debug(
+                "%s: K01 phase pair +%.2fs (%.2fs, ok=%s)",
+                self.title,
+                elapsed,
+                duration,
+                details.get("ok"),
+            )
+        elif event == "tx":
+            self.phases.append(f"tx@{elapsed:.2f}s")
+            _LOGGER.debug(
+                "%s: K01 phase tx +%.2fs (%s seq=%s packets=%s)",
+                self.title,
+                elapsed,
+                details.get("code"),
+                details.get("seq"),
+                details.get("packets"),
+            )
+        elif event == "ack":
+            self.phases.append(f"ack={duration:.2f}s")
+            _LOGGER.debug(
+                "%s: K01 phase ack +%.2fs (%.2fs, %s seq=%s ok=%s)",
+                self.title,
+                elapsed,
+                duration,
+                details.get("code"),
+                details.get("seq"),
+                details.get("ok"),
+            )
+        elif event == "disconnected":
+            expected = details.get("expected")
+            self.phases.append(f"disc({'exp' if expected else 'unexp'}@{elapsed:.2f}s)")
+            _LOGGER.debug(
+                "%s: K01 phase disconnected +%.2fs (expected=%s, proxy=%s)",
+                self.title,
+                elapsed,
+                expected,
+                self.proxy_name or self.proxy_source or "local",
+            )
+
+    def mark(self, label: str, detail: str | None = None) -> None:
+        elapsed = monotonic() - self.started
+        self.phases.append(label if detail is None else f"{label}={detail}")
+        _LOGGER.debug(
+            "%s: K01 phase %s +%.2fs%s",
+            self.title,
+            label,
+            elapsed,
+            "" if detail is None else f" ({detail})",
+        )
+
+    def summary(self) -> str:
+        parts = [f"kind={self.kind}", "reused" if self.reused else "fresh"]
+        if self.queue_wait >= 0.01:
+            parts.append(f"queue={self.queue_wait:.2f}s")
+        if self.proxy_name or self.proxy_source:
+            proxy = self.proxy_name or self.proxy_source
+            if self.proxy_rssi is not None:
+                proxy = f"{proxy}({self.proxy_rssi}dBm)"
+            parts.append(f"proxy={proxy}")
+        if self.attempts:
+            parts.append(f"attempts={self.attempts}")
+        if self.phases:
+            parts.append(" ".join(self.phases))
+        return " ".join(parts)
+
+
+_SESSION_TRACE: ContextVar[SessionTrace | None] = ContextVar(
+    "k01_session_trace", default=None
+)
+
+
+def _format_routes(paths, address, free, limit=6):
+    """Format top connectable candidate proxies/adapters for debug logs."""
+    now = monotonic()
+    ranked = sorted(
+        paths,
+        key=lambda path: path.advertisement.rssi,
+        reverse=True,
+    )
+    items = []
+    for path in ranked[:limit]:
+        scanner = path.scanner
+        name = getattr(scanner, "name", None) or scanner.source
+        meta = []
+        if scanner.connector:
+            if scanner.source not in free:
+                meta.append("busy")
+            get_alloc = getattr(scanner, "get_allocations", None)
+            alloc = get_alloc() if callable(get_alloc) else None
+            if alloc and alloc.slots:
+                meta.append(f"{alloc.free}/{alloc.slots}")
+        get_failures = getattr(scanner, "connection_failures", None)
+        if callable(get_failures):
+            failures = get_failures(address)
+            if failures:
+                meta.append(f"f={failures}")
+        timestamps = getattr(scanner, "discovered_device_timestamps", None)
+        if isinstance(timestamps, dict):
+            heard = timestamps.get(address)
+            if heard is not None:
+                meta.append(f"{max(0.0, now - heard):.1f}s")
+        suffix = f"({','.join(meta)})" if meta else ""
+        items.append(f"{name}:{path.advertisement.rssi}{suffix}")
+    return ", ".join(items)
 
 
 def available_proxies(paths):
@@ -45,26 +206,47 @@ class ProxyClient(BleakClientWithServiceCache):
 
     # Leave room for four connection attempts during a status request.
     attempt_timeout = 8
+    weak_attempt_timeout = 11
     _tried_proxies = frozenset()
+    _avoid_proxies = None
+    _attempt_timeout_cm = None
+    _attempt_started = 0.0
+    _attempt_limit = 0.0
+    _selected_proxy = None
 
     def _async_get_backend_for_ble_device(self, manager, scanner, ble_device):
         """Let HA try a different free proxy after a failed connection."""
         # habluetooth asks its client about each candidate in score order.
         # A new client is created per connection, so this preference applies
         # only to retries within one request. Keep HA's own slot checks.
-        if scanner.connector and self._tried_proxies:
+        trace = _SESSION_TRACE.get()
+        if self._avoid_proxies is None:
+            self._avoid_proxies = (
+                trace.avoid_proxies if trace is not None else frozenset()
+            )
+        pick = "ha_score"
+        paths = None
+        if scanner.connector and (self._tried_proxies or self._avoid_proxies):
             paths = manager.async_scanner_devices_by_address(ble_device.address, True)
             free = available_proxies(paths)
-            remaining = free - self._tried_proxies
+            excluded = self._tried_proxies | self._avoid_proxies
+            remaining = free - excluded
             if not remaining:
+                pick = (
+                    "avoid_fallback"
+                    if self._avoid_proxies and not self._tried_proxies
+                    else "wrap_around"
+                )
                 self._tried_proxies = frozenset()
+                self._avoid_proxies = frozenset()
             elif scanner.source not in remaining:
                 return None
             elif len(self._tried_proxies) == 1 and len(remaining) > 1:
                 # Old failure penalties can put the strongest proxy last for
                 # many requests. Give it one chance if it still hears the knob.
+                eligible = free - self._avoid_proxies
                 strongest = max(
-                    (p for p in paths if p.scanner.source in free),
+                    (p for p in paths if p.scanner.source in eligible),
                     key=lambda path: path.advertisement.rssi,
                 ).scanner
                 heard = strongest.discovered_device_timestamps.get(ble_device.address)
@@ -76,44 +258,187 @@ class ProxyClient(BleakClientWithServiceCache):
                     and monotonic() - heard <= UNLOCK_TIMEOUT
                 ):
                     return None
+                if (
+                    strongest.source == scanner.source
+                    and heard is not None
+                    and monotonic() - heard <= UNLOCK_TIMEOUT
+                ):
+                    pick = "strongest_rescue"
+            elif self._avoid_proxies and not self._tried_proxies:
+                pick = "avoid_redirect"
         backend = super()._async_get_backend_for_ble_device(
             manager, scanner, ble_device
         )
-        if backend is not None and scanner.connector:
-            self._tried_proxies |= {scanner.source}
+        if backend is not None:
+            if scanner.connector:
+                self._tried_proxies |= {scanner.source}
+            if paths is None:
+                paths = manager.async_scanner_devices_by_address(
+                    ble_device.address, True
+                )
+            matched = next(
+                (p for p in paths if p.scanner.source == scanner.source),
+                None,
+            )
+            rssi = matched.advertisement.rssi if matched is not None else None
+            timestamps = getattr(scanner, "discovered_device_timestamps", None)
+            heard = (
+                timestamps.get(ble_device.address)
+                if isinstance(timestamps, dict)
+                else None
+            )
+            adv_age = None if heard is None else max(0.0, monotonic() - heard)
+            get_failures = getattr(scanner, "connection_failures", None)
+            failures = (
+                get_failures(ble_device.address) if callable(get_failures) else None
+            )
+            get_in_progress = getattr(scanner, "connections_in_progress", None)
+            in_progress = get_in_progress() if callable(get_in_progress) else None
+            get_alloc = getattr(scanner, "get_allocations", None)
+            alloc = get_alloc() if callable(get_alloc) else None
+            slots = f"{alloc.free}/{alloc.slots}" if alloc and alloc.slots else None
+            boosted = False
+            if (
+                self._attempt_timeout_cm is not None
+                and trace is not None
+                and rssi is not None
+                and rssi <= WEAK_SIGNAL_DBM
+                and self.weak_attempt_timeout > self.attempt_timeout
+            ):
+                new_limit = self.weak_attempt_timeout
+                if trace.deadline is not None:
+                    new_limit = min(
+                        new_limit,
+                        max(0.0, trace.deadline - self._attempt_started),
+                    )
+                if new_limit > self._attempt_limit:
+                    self._attempt_limit = new_limit
+                    self._attempt_timeout_cm.reschedule(
+                        self._attempt_started + new_limit
+                    )
+                    boosted = True
+            self._selected_proxy = {
+                "name": getattr(scanner, "name", None) or scanner.source,
+                "source": scanner.source,
+                "rssi": rssi,
+                "adv_age": adv_age,
+                "failures": failures,
+                "in_progress": in_progress,
+                "slots": slots,
+                "pick": pick,
+                "boosted": boosted,
+            }
+            if trace is not None:
+                trace.proxy_name = self._selected_proxy["name"]
+                trace.proxy_source = scanner.source
+                trace.proxy_rssi = rssi
         return backend
 
     async def connect(self, **kwargs):
         # Bound only the GATT connection. HA records a failed path on
         # cancellation and scores the available paths again on each retry.
-        async with asyncio.timeout(self.attempt_timeout):
-            await super().connect(**kwargs)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        trace = _SESSION_TRACE.get()
+        limit = self.attempt_timeout
+        if trace is not None and trace.deadline is not None:
+            remaining = trace.deadline - started
+            if remaining <= 0:
+                raise TimeoutError()
+            limit = min(limit, remaining)
+        self._attempt_started = started
+        self._attempt_limit = limit
+        self._selected_proxy = None
+        outcome = "opened"
+        try:
+            async with asyncio.timeout(limit) as attempt_cm:
+                self._attempt_timeout_cm = attempt_cm
+                await super().connect(**kwargs)
+        except TimeoutError:
+            outcome = "timeout"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as exc:
+            outcome = f"error({type(exc).__name__})"
+            raise
+        finally:
+            self._attempt_timeout_cm = None
+            elapsed = loop.time() - started
+            if trace is not None:
+                trace.attempts += 1
+                attempt_no = trace.attempts
+                title = trace.title
+            else:
+                attempt_no = len(self._tried_proxies)
+                title = getattr(self, "address", "K01")
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                selected = self._selected_proxy or {}
+                proxy = selected.get("name") or selected.get("source") or "unknown"
+                source = selected.get("source")
+                proxy_label = (
+                    f"{proxy} ({source})" if source and source != proxy else proxy
+                )
+                boost = (
+                    f", boosted from {self.attempt_timeout:.2f}s"
+                    if selected.get("boosted")
+                    else ""
+                )
+                details = []
+                if selected.get("rssi") is not None:
+                    details.append(f"rssi={selected['rssi']}dBm")
+                if selected.get("adv_age") is not None:
+                    details.append(f"adv_age={selected['adv_age']:.1f}s")
+                if selected.get("failures") is not None:
+                    details.append(f"failures={selected['failures']}")
+                if selected.get("slots") is not None:
+                    details.append(f"slots={selected['slots']}")
+                if selected.get("in_progress") is not None:
+                    details.append(f"in_progress={selected['in_progress']}")
+                if selected.get("pick"):
+                    details.append(f"pick={selected['pick']}")
+                _LOGGER.debug(
+                    "%s: K01 connect #%d %s in %.2fs (limit %.2fs%s) via %s%s",
+                    title,
+                    attempt_no,
+                    outcome,
+                    elapsed,
+                    self._attempt_limit,
+                    boost,
+                    proxy_label,
+                    f" {' '.join(details)}" if details else "",
+                )
 
 
 class WeakSignalProxyClient(ProxyClient):
     """Allow a slower weak-signal connection on non-access sessions while rotating."""
 
     attempt_timeout = 11
+    weak_attempt_timeout = 11
 
 
 class AccessClient(ProxyClient):
     """Allow three useful attempts with the connector's 250 ms retry delay."""
 
     attempt_timeout = 3.25
+    weak_attempt_timeout = 4.9
 
 
 class WeakSignalAccessClient(AccessClient):
     """Allow a slow connection when even the strongest route is weak."""
 
     # A weak proxy took 6.9 s to connect. Short retries kept interrupting it.
-    # The outer access deadline still includes setup, the write and confirmation.
+    # The access deadline still bounds setup and transmission.
     attempt_timeout = 7
+    weak_attempt_timeout = 7
 
 
 class MultiProxyAccessClient(AccessClient):
     """Share the deadline between two weak proxies, including retry backoff."""
 
     attempt_timeout = 4.9
+    weak_attempt_timeout = 4.9
 
 
 class MotorUnconfirmed(HomeAssistantError):
@@ -315,19 +640,48 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.clear_retry()
         return reports
 
-    async def execute(self, operation=None, *, request=None, access=False):
+    async def execute(
+        self,
+        operation=None,
+        *,
+        request=None,
+        access=False,
+        deadline=None,
+        avoid_proxies=frozenset(),
+        trace=None,
+    ):
         try:
             if operation is None:
                 reports = await self.read_status(keep_open=True)
                 result = None
             else:
-                async with self.mutex:
+                loop = asyncio.get_running_loop()
+                queue_started = loop.time()
+                acquired = False
+                try:
+                    if deadline is not None:
+                        async with asyncio.timeout_at(deadline):
+                            await self.mutex.acquire()
+                            acquired = True
+                    else:
+                        await self.mutex.acquire()
+                        acquired = True
+                    if trace is not None:
+                        trace.queue_wait = loop.time() - queue_started
+                    if deadline is not None and loop.time() >= deadline:
+                        raise TimeoutError()
                     reports, result = await self.session(
                         operation,
                         request=request,
                         keep_open=request is not None,
                         access=access,
+                        deadline=deadline,
+                        avoid_proxies=avoid_proxies,
+                        trace=trace,
                     )
+                finally:
+                    if acquired:
+                        self.mutex.release()
         except (ServiceValidationError, MotorUnconfirmed):
             raise
         except HomeAssistantError as exc:
@@ -348,11 +702,38 @@ class KnobCoordinator(DataUpdateCoordinator):
         return result
 
     async def disconnect(self, lock):
+        started = monotonic()
+        proxy = getattr(lock, "proxy_name", None) or getattr(
+            lock, "proxy_source", None
+        )
+        suffix = f" via {proxy}" if proxy else ""
         try:
             async with asyncio.timeout(10):
                 await lock.stop()
-        except (TimeoutError, BleakError):
-            _LOGGER.warning("K01 disconnect did not complete")
+        except (TimeoutError, BleakError) as exc:
+            _LOGGER.warning(
+                "%s: K01 disconnect did not complete after %.2fs (%s)%s",
+                self.config_entry.title,
+                monotonic() - started,
+                type(exc).__name__,
+                suffix,
+            )
+            return
+        elapsed = monotonic() - started
+        if elapsed >= SLOW_DISCONNECT_SECONDS:
+            _LOGGER.warning(
+                "%s: K01 disconnect slow (%.2fs)%s",
+                self.config_entry.title,
+                elapsed,
+                suffix,
+            )
+        else:
+            _LOGGER.debug(
+                "%s: K01 disconnect completed in %.2fs%s",
+                self.config_entry.title,
+                elapsed,
+                suffix,
+            )
 
     def take_idle(self):
         lock = self.idle_lock
@@ -387,12 +768,40 @@ class KnobCoordinator(DataUpdateCoordinator):
                 await self.disconnect(lock)
 
     async def session(
-        self, operation=None, *, request=None, keep_open=False, access=False
+        self,
+        operation=None,
+        *,
+        request=None,
+        keep_open=False,
+        access=False,
+        deadline=None,
+        avoid_proxies=frozenset(),
+        trace=None,
     ):
         address = self.profile.address
         key, target = request or (None, None)
         partial = "unlocked" not in self.profile.status_fields
+        if trace is None:
+            kind = (
+                "refresh"
+                if operation is None
+                else (f"{key}={target}" if key is not None else "operation")
+            )
+            trace = SessionTrace(
+                self.config_entry.title,
+                kind,
+                access=access,
+                deadline=deadline,
+                avoid_proxies=avoid_proxies,
+            )
+        else:
+            trace.access = access
+            trace.deadline = deadline
+            trace.avoid_proxies = avoid_proxies
+        loop = asyncio.get_running_loop()
         for attempt in range(2):
+            if deadline is not None and loop.time() >= deadline:
+                raise TimeoutError()
             lock = self.take_idle()
             # A second status request on V1.7 only returns battery reports.
             # Reconnect for refreshes, reuse a live session for writes.
@@ -402,12 +811,12 @@ class KnobCoordinator(DataUpdateCoordinator):
                 await self.disconnect(lock)
                 lock = None
             fresh = lock is None
-            _LOGGER.debug(
-                "%s: K01 session using %s connection",
-                self.config_entry.title,
-                "new" if fresh else "existing",
-            )
+            trace.reused = not fresh
+            device = None
             if fresh:
+                trace.proxy_name = None
+                trace.proxy_source = None
+                trace.proxy_rssi = None
                 self.link_reports.clear()
                 device = bluetooth.async_ble_device_from_address(
                     self.hass, address, connectable=True
@@ -445,13 +854,36 @@ class KnobCoordinator(DataUpdateCoordinator):
                         )
                 elif len(free) > 1:
                     lock.client_class = WeakSignalProxyClient if weak else ProxyClient
-                if access or len(free) > 1:
-                    _LOGGER.debug(
-                        "%s: strongest signal %s dBm, connect attempt limit %.2fs",
-                        self.config_entry.title,
-                        best,
-                        lock.client_class.attempt_timeout,
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    routes = _format_routes(paths, address, free) if paths else "none"
+                    limit = getattr(
+                        getattr(lock, "client_class", None), "attempt_timeout", None
                     )
+                    limit_text = f"{limit:.2f}s" if limit is not None else "default"
+                    avoid_text = (
+                        f", avoid={sorted(avoid_proxies)}" if avoid_proxies else ""
+                    )
+                    _LOGGER.debug(
+                        "%s: K01 session (%s, new, strongest %s dBm, limit %s, free=%d%s, routes=[%s])",
+                        self.config_entry.title,
+                        trace.kind,
+                        best,
+                        limit_text,
+                        len(free),
+                        avoid_text,
+                        routes,
+                    )
+            else:
+                trace.proxy_name = getattr(lock, "proxy_name", None)
+                trace.proxy_source = getattr(lock, "proxy_source", None)
+                trace.proxy_rssi = getattr(lock, "proxy_rssi", None)
+                _LOGGER.debug(
+                    "%s: K01 session (%s, existing via %s)",
+                    self.config_entry.title,
+                    trace.kind,
+                    trace.proxy_name or trace.proxy_source or "unknown",
+                )
+            lock._phase_callback = trace.on_phase
             # Repeated status requests often return battery alone. On a live
             # link an opposite motor/auto-lock report makes a pre-read redundant.
             # The new command still needs its own matching report.
@@ -473,34 +905,65 @@ class KnobCoordinator(DataUpdateCoordinator):
 
             unregister = lock.register_callback(report)
             operation_started = False
-            started = asyncio.get_running_loop().time()
+            started = loop.time()
             phase = "Bluetooth setup and status request"
             setup_timeout = (
                 55
                 if getattr(lock, "client_class", None) is WeakSignalProxyClient
                 else 40
             )
+            setup_deadline = (
+                min(started + setup_timeout, deadline)
+                if deadline is not None
+                else started + setup_timeout
+            )
+            trace_token = _SESSION_TRACE.set(trace)
             try:
-                async with asyncio.timeout(setup_timeout):
+                async with asyncio.timeout_at(setup_deadline):
                     if fresh:
                         await lock.initialize()
+                        if trace.proxy_source is None:
+                            details = getattr(device, "details", None)
+                            if isinstance(details, dict) and details.get("source"):
+                                trace.proxy_source = details["source"]
+                        lock.proxy_name = trace.proxy_name
+                        lock.proxy_source = trace.proxy_source
+                        lock.proxy_rssi = trace.proxy_rssi
                     if read_status:
                         await lock.update()
                         self.firmware = lock.device_version
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError()
                 phase = "status report"
                 if read_status:
                     # After an authenticated status ACK, some knobs send only
                     # battery until a write or motor transition. A pre-read is
                     # useful for skipping no-ops, but isn't write confirmation.
-                    wait = PRE_WRITE_WAIT if key is not None else STATUS_TIMEOUT
-                    try:
-                        await asyncio.wait_for(snapshot.wait(), wait)
-                    except TimeoutError:
-                        if key is None and not reports:
-                            raise EmptyStatusError(
-                                "K01 acknowledged the status request but returned "
-                                "no usable status. Refresh to try again."
-                            ) from None
+                    wait = (
+                        STATUS_TIMEOUT
+                        if key is None
+                        else (
+                            PRE_WRITE_WAIT
+                            if deadline is None
+                            else min(
+                                PRE_WRITE_WAIT,
+                                max(0.0, deadline - loop.time() - 0.25),
+                            )
+                        )
+                    )
+                    if not snapshot.is_set() and wait > 0:
+                        try:
+                            await asyncio.wait_for(snapshot.wait(), wait)
+                        except TimeoutError:
+                            pass
+                    if snapshot.is_set():
+                        trace.mark("status_dp", ",".join(sorted(reports)))
+                    elif key is None and not reports:
+                        raise EmptyStatusError(
+                            "K01 acknowledged the status request but returned "
+                            "no usable status. Refresh to try again."
+                        )
+                    else:
                         _LOGGER.debug(
                             "%s: incomplete K01 status, received %s",
                             self.config_entry.title,
@@ -530,21 +993,41 @@ class KnobCoordinator(DataUpdateCoordinator):
                         self.hass, IDLE_SECONDS, self.close_idle
                     )
                     self.idle_lock = lock
+                _LOGGER.debug(
+                    "%s: K01 session ok in %.2fs (%s)",
+                    self.config_entry.title,
+                    loop.time() - started,
+                    trace.summary(),
+                )
                 return reports, result
             except asyncio.CancelledError:
                 _LOGGER.info(
-                    "%s: K01 cancelled during %s after %.2fs on %s connection",
+                    "%s: K01 cancelled during %s after %.2fs on %s connection (%s)",
                     self.config_entry.title,
                     phase,
-                    asyncio.get_running_loop().time() - started,
+                    loop.time() - started,
                     "new" if fresh else "reused",
+                    trace.summary(),
                 )
                 raise
             except (BleakError, TuyaBLEError, TimeoutError, ValueError) as exc:
+                err_text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                _LOGGER.debug(
+                    "%s: K01 session error during %s after %.2fs (%s; %s)",
+                    self.config_entry.title,
+                    phase,
+                    loop.time() - started,
+                    err_text,
+                    trace.summary(),
+                )
                 if operation_started:
+                    if deadline is not None and isinstance(exc, TimeoutError):
+                        raise
                     raise HomeAssistantError(
                         "K01 operation unconfirmed. Refresh before retrying"
                     ) from exc
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError() from exc
                 # The retry connector already exhausted its connection attempts.
                 if attempt or (fresh and isinstance(exc, BleakNotFoundError)):
                     raise BluetoothSetupError(
@@ -552,13 +1035,18 @@ class KnobCoordinator(DataUpdateCoordinator):
                         "Close Smart Life and check adapter or proxy range."
                     ) from exc
             finally:
+                _SESSION_TRACE.reset(trace_token)
                 unregister()
                 if self.idle_lock is lock:
+                    lock._phase_callback = None
                     self.stop_listening = lock.register_callback(self.idle_report)
                 if self.idle_lock is not lock:
                     await self.disconnect(lock)
+                    lock._phase_callback = None
 
-    async def set_value(self, action, value, key, target):
+    async def set_value(
+        self, action, value, key, target, *, avoid_proxies=frozenset()
+    ):
         request = (key, target)
         if request in self.pending:
             raise ServiceValidationError("This K01 command is already in progress")
@@ -579,7 +1067,14 @@ class KnobCoordinator(DataUpdateCoordinator):
                     asyncio.get_running_loop().time() + REFRESH_GRACE
                 )
             if action != "auto-lock" or not target:
-                return await self._write_value(action, value, key, target, deadline)
+                return await self._write_value(
+                    action,
+                    value,
+                    key,
+                    target,
+                    deadline,
+                    avoid_proxies=avoid_proxies,
+                )
 
             # Enabling auto-lock is idempotent. Retry only this operation,
             # checking a new connection for confirmation before another write.
@@ -587,7 +1082,14 @@ class KnobCoordinator(DataUpdateCoordinator):
             for attempt in range(2):
                 try:
                     async with asyncio.timeout(RESTORE_TIMEOUT):
-                        await self._write_value(action, value, key, target, deadline)
+                        await self._write_value(
+                            action,
+                            value,
+                            key,
+                            target,
+                            deadline,
+                            avoid_proxies=avoid_proxies if not attempt else frozenset(),
+                        )
                 except (HomeAssistantError, TimeoutError) as exc:
                     if not attempt:
                         await asyncio.sleep(RESTORE_BACKOFF)
@@ -609,11 +1111,28 @@ class KnobCoordinator(DataUpdateCoordinator):
         finally:
             self.pending.remove(request)
 
-    async def _write_value(self, action, value, key, target, deadline):
+    async def _write_value(
+        self,
+        action,
+        value,
+        key,
+        target,
+        deadline,
+        *,
+        avoid_proxies=frozenset(),
+    ):
         description = "Unlock" if action == "unlock" else "Disabling auto-lock"
+        action_label = action if value is None else f"{action}={value}"
         attempted = False
+        trace = SessionTrace(
+            self.config_entry.title,
+            action_label,
+            access=deadline is not None,
+            deadline=deadline,
+            avoid_proxies=avoid_proxies,
+        )
 
-        async def wait_for_motor(lock, reports, changed):
+        async def wait_for_motor(lock, reports, changed, limit=None):
             if (
                 key != "auto_lock"
                 or "unlocked" in reports
@@ -621,14 +1140,17 @@ class KnobCoordinator(DataUpdateCoordinator):
                 or not lock.connected
             ):
                 return
-            remaining = (
-                PRE_WRITE_WAIT
-                if deadline is None
-                else min(
-                    PRE_WRITE_WAIT,
-                    deadline - asyncio.get_running_loop().time() - 0.5,
+            if limit is None:
+                remaining = (
+                    PRE_WRITE_WAIT
+                    if deadline is None
+                    else min(
+                        PRE_WRITE_WAIT,
+                        deadline - asyncio.get_running_loop().time() - 0.5,
+                    )
                 )
-            )
+            else:
+                remaining = min(PRE_WRITE_WAIT, limit)
             if remaining <= 0:
                 return
             changed.clear()
@@ -639,31 +1161,78 @@ class KnobCoordinator(DataUpdateCoordinator):
                         changed.clear()
             except TimeoutError:
                 pass
+            if "unlocked" in reports:
+                trace.mark("motor_dp", f"unlocked={reports['unlocked']}")
 
         async def write(lock, reports, changed):
             nonlocal attempted
             if reports.get(key) == target:
+                trace.mark("noop", f"{key}={target}")
                 await wait_for_motor(lock, reports, changed)
                 return False
             changed.clear()
+            loop = asyncio.get_running_loop()
             if deadline is not None:
                 if (key, not target) in self.pending:
                     raise ServiceValidationError(
                         f"{description} superseded before sending"
                     )
-                if asyncio.get_running_loop().time() >= deadline:
+                if loop.time() >= deadline:
                     raise HomeAssistantError(f"{description} expired before sending")
-            attempted = True
+            confirm_timeout = (
+                min(WRITE_TIMEOUT, ACCESS_CONFIRM_TIMEOUT, UNLOCK_TIMEOUT)
+                if deadline is not None
+                else WRITE_TIMEOUT
+            )
+            confirm_cm = (
+                asyncio.timeout_at(deadline)
+                if deadline is not None
+                else asyncio.timeout(WRITE_TIMEOUT)
+            )
+            tx_started = None
+
+            def on_send():
+                nonlocal attempted, tx_started
+                now = loop.time()
+                if deadline is not None:
+                    if (key, not target) in self.pending:
+                        raise ServiceValidationError(
+                            f"{description} superseded before sending"
+                        )
+                    if now >= deadline:
+                        raise TimeoutError()
+                attempted = True
+                tx_started = monotonic()
+                if key == "auto_lock":
+                    reports.pop("unlocked", None)
+                if deadline is not None:
+                    confirm_cm.reschedule(now + confirm_timeout)
+                trace.mark(
+                    "send",
+                    f"{action_label} grace={confirm_timeout:.2f}s"
+                    if deadline is not None
+                    else action_label,
+                )
+
             sent = False
-            if key == "auto_lock":
-                reports.pop("unlocked", None)
             try:
-                async with asyncio.timeout(WRITE_TIMEOUT):
-                    await lock.command(action, value)
+                async with confirm_cm:
+                    if deadline is not None and hasattr(lock, "access_send"):
+                        with lock.access_send(deadline, on_send):
+                            await lock.command(action, value)
+                    else:
+                        on_send()
+                        await lock.command(action, value)
                     sent = True
                     while reports.get(key) != target:
                         await changed.wait()
                         changed.clear()
+            except BleakError as exc:
+                if not attempted:
+                    raise BluetoothSetupError(
+                        "K01 disconnected before sending"
+                    ) from exc
+                raise
             except TimeoutError as exc:
                 if sent and key == "unlocked" and lock.connected:
                     self.async_set_updated_data(
@@ -673,19 +1242,37 @@ class KnobCoordinator(DataUpdateCoordinator):
                         "No motor report from this K01. Check the physical lock."
                     ) from exc
                 raise
-            await wait_for_motor(lock, reports, changed)
+            if tx_started is not None:
+                trace.mark(
+                    "write_dp",
+                    f"{key}={target} in {monotonic() - tx_started:.2f}s",
+                )
+            confirm_when = confirm_cm.when()
+            motor_limit = (
+                None if confirm_when is None else confirm_when - loop.time()
+            )
+            await wait_for_motor(lock, reports, changed, limit=motor_limit)
             return True
 
         try:
-            async with asyncio.timeout_at(deadline):
-                await self.execute(
-                    write, request=(key, target), access=deadline is not None
-                )
+            await self.execute(
+                write,
+                request=(key, target),
+                access=deadline is not None,
+                deadline=deadline,
+                avoid_proxies=avoid_proxies,
+                trace=trace,
+            )
         except (Exception, asyncio.CancelledError) as exc:
             if deadline is None or isinstance(exc, MotorUnconfirmed):
                 raise
             if not attempted:
-                _LOGGER.info("%s: %s not sent", self.config_entry.title, description)
+                _LOGGER.info(
+                    "%s: %s not sent (%s)",
+                    self.config_entry.title,
+                    description,
+                    trace.summary(),
+                )
                 if isinstance(exc, TimeoutError):
                     raise HomeAssistantError(
                         f"{description} expired before sending"
@@ -694,12 +1281,27 @@ class KnobCoordinator(DataUpdateCoordinator):
             # A lost acknowledgement can leave the door in passage mode.
             # Recover only after a possible write, outside the expired deadline
             # and the session mutex. Never replay an unlock or a disable.
+            err_text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            _LOGGER.warning(
+                "%s: %s unconfirmed (%s; %s)",
+                self.config_entry.title,
+                description,
+                err_text,
+                trace.summary(),
+            )
             if action == "auto-lock":
                 self.async_set_updated_data(
                     {**(self.data or {}), "auto_lock": None, "unlocked": None}
                 )
+                avoid = (
+                    frozenset({trace.proxy_source})
+                    if trace.proxy_source
+                    else frozenset()
+                )
                 if (key, True) not in self.pending:
-                    await self.set_value("auto-lock", "on", key, True)
+                    await self.set_value(
+                        "auto-lock", "on", key, True, avoid_proxies=avoid
+                    )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise HomeAssistantError(

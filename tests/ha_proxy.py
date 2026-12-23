@@ -22,9 +22,11 @@ async def main():
     # order so that the test exercises HA's real backend and slot selection.
     install_multiple_bleak_catcher()
     from custom_components.k01_ble.coordinator import (
+        _SESSION_TRACE,
         AccessClient,
         MultiProxyAccessClient,
         ProxyClient,
+        SessionTrace,
         WeakSignalAccessClient,
         WeakSignalProxyClient,
     )
@@ -122,8 +124,129 @@ async def main():
             assert client.is_connected
             assert attempts == expected, attempts
             assert all(s.connections_in_progress() == 0 for s in scanners.values())
+
+    # Scoped avoid_proxies skips the avoided proxy when alternatives exist,
+    # wraps back to it if all alternatives fail, and falls back immediately
+    # when the avoided proxy is the only free one.
+    alternate = "free"
+    for mode, expected in (
+        ("redirect", ["fallback"]),
+        ("wrap", ["fallback", "third", "primary"]),
+        ("only_free", ["primary"]),
+    ):
+        manager = Manager()
+        set_manager(manager)
+        attempts = []
+        paths = []
+        scanners = {}
+        routes = (
+            (("primary", -76),)
+            if mode == "only_free"
+            else (("primary", -76), ("fallback", -86), ("third", -92))
+        )
+        for source, signal in routes:
+            scanner = Scanner(
+                source,
+                source,
+                HaBluetoothConnector(Backend, source, lambda: True),
+                True,
+            )
+            scanners[source] = scanner
+            device = BLEDevice(ADDRESS, "Desk", {"source": source})
+            adv = AdvertisementData("Desk", {}, {}, [], None, signal, ())
+            paths.append(BluetoothScannerDevice(scanner, device, adv))
+        trace = SessionTrace(
+            "Desk", "auto-lock=on", avoid_proxies=frozenset({"primary"})
+        )
+        token = _SESSION_TRACE.set(trace)
+        try:
+            with (
+                patch.object(ProxyClient, "attempt_timeout", 0.02),
+                patch.object(ProxyClient, "weak_attempt_timeout", 0.02),
+                patch.object(connector, "get_connected_devices", return_value=[]),
+                patch.object(connector, "wait_for_disconnect", return_value=None),
+            ):
+                async with asyncio.timeout(1):
+                    client = await connector.establish_connection(
+                        ProxyClient,
+                        paths[0].ble_device,
+                        "Desk",
+                        use_services_cache=False,
+                    )
+        finally:
+            _SESSION_TRACE.reset(token)
+        assert client.is_connected
+        assert attempts == expected, (mode, attempts)
+        assert trace.proxy_source == expected[-1]
+        assert all(s.connections_in_progress() == 0 for s in scanners.values())
+
+    # AccessClient boosts the per-attempt timeout when HA selects a weak
+    # (<= -80 dBm) proxy even though a stronger penalized proxy exists,
+    # while keeping the shorter timeout on a strong chosen proxy.
+    class SlowBackend:
+        def __init__(self, device, **kwargs):
+            self.source = device.details["source"]
+            self.is_connected = False
+
+        async def connect(self, *args, **kwargs):
+            attempts.append(self.source)
+            await asyncio.sleep(0.06 if self.source == slow_source else 0.01)
+            self.is_connected = True
+
+    for scenario, slow_source, penalize_primary, expected in (
+        ("weak_boosted", "fallback", True, ["fallback"]),
+        ("strong_not_boosted", "primary", False, ["primary", "fallback"]),
+    ):
+        manager = Manager()
+        set_manager(manager)
+        attempts = []
+        paths = []
+        scanners = {}
+        for source, signal in (("primary", -75), ("fallback", -88)):
+            scanner = Scanner(
+                source,
+                source,
+                HaBluetoothConnector(SlowBackend, source, lambda: True),
+                True,
+            )
+            if source == "primary" and penalize_primary:
+                for _ in range(7):
+                    scanner._add_connecting(ADDRESS)
+                    scanner._finished_connecting(ADDRESS, False)
+            scanners[source] = scanner
+            device = BLEDevice(ADDRESS, "Desk", {"source": source})
+            adv = AdvertisementData("Desk", {}, {}, [], None, signal, ())
+            paths.append(BluetoothScannerDevice(scanner, device, adv))
+        trace = SessionTrace(
+            "Desk",
+            "auto-lock=off",
+            access=True,
+            deadline=asyncio.get_running_loop().time() + 1.0,
+        )
+        token = _SESSION_TRACE.set(trace)
+        try:
+            with (
+                patch.object(AccessClient, "attempt_timeout", 0.03),
+                patch.object(AccessClient, "weak_attempt_timeout", 0.12),
+                patch.object(connector, "get_connected_devices", return_value=[]),
+                patch.object(connector, "wait_for_disconnect", return_value=None),
+            ):
+                async with asyncio.timeout(1):
+                    client = await connector.establish_connection(
+                        AccessClient,
+                        paths[0].ble_device,
+                        "Desk",
+                        use_services_cache=False,
+                    )
+        finally:
+            _SESSION_TRACE.reset(token)
+        assert client.is_connected
+        assert attempts == expected, (scenario, attempts)
+        assert all(s.connections_in_progress() == 0 for s in scanners.values())
+
     print(
-        "HA proxy retry, slot availability, signal recency and failure history passed"
+        "HA proxy retry, slot availability, signal recency, failure history, "
+        "avoid_proxies and per-route weak timeout passed"
     )
 
 
