@@ -24,6 +24,8 @@ _LOGGER = logging.getLogger(__name__)
 UNLOCK_TIMEOUT = 10
 ACCESS_CONFIRM_TIMEOUT = 6
 WEAK_SIGNAL_DBM = -80
+FRESH_ADV_SECONDS = 30
+FAILED_PROXY_COOLDOWN = 20
 IDLE_SECONDS = 12
 WRITE_TIMEOUT = 15
 STATUS_TIMEOUT = 10
@@ -33,6 +35,8 @@ RESTORE_BACKOFF = 2
 REFRESH_GRACE = 0.5
 RETRY_REFRESH_SECONDS = 90
 SLOW_DISCONNECT_SECONDS = 3.0
+ACCESS_REQUESTS = frozenset({("unlocked", True), ("auto_lock", False)})
+LOCKING_REQUESTS = frozenset({("unlocked", False), ("auto_lock", True)})
 
 
 @dataclass
@@ -51,6 +55,8 @@ class SessionTrace:
     proxy_source: str | None = None
     proxy_rssi: int | None = None
     attempts: int = 0
+    failed_proxies: set[str] = field(default_factory=set)
+    opened_proxy: str | None = None
     phases: list[str] = field(default_factory=list)
 
     def on_phase(self, event: str, **details: object) -> None:
@@ -192,12 +198,32 @@ def _format_routes(paths, address, free, limit=6):
     return ", ".join(items)
 
 
+def _is_fresh(scanner, address, now):
+    """Return True if the scanner heard this lock recently (or lacks timestamps)."""
+    timestamps = getattr(scanner, "discovered_device_timestamps", None)
+    if not isinstance(timestamps, dict):
+        return True
+    heard = timestamps.get(address)
+    return heard is not None and (now - heard) <= FRESH_ADV_SECONDS
+
+
 def available_proxies(paths):
     """Return proxy sources with a free connection slot, excluding local adapters."""
     return {
         path.scanner.source
         for path in paths
         if path.scanner.connector and path.scanner.connector.can_connect()
+    }
+
+
+def fresh_proxies(paths, address, free, now=None):
+    """Return free proxies that heard the lock within FRESH_ADV_SECONDS."""
+    if now is None:
+        now = monotonic()
+    return {
+        path.scanner.source
+        for path in paths
+        if path.scanner.source in free and _is_fresh(path.scanner, address, now)
     }
 
 
@@ -215,7 +241,7 @@ class ProxyClient(BleakClientWithServiceCache):
     _selected_proxy = None
 
     def _async_get_backend_for_ble_device(self, manager, scanner, ble_device):
-        """Let HA try a different free proxy after a failed connection."""
+        """Let HA try fresh, non-avoided free proxies before stale or repeated ones."""
         # habluetooth asks its client about each candidate in score order.
         # A new client is created per connection, so this preference applies
         # only to retries within one request. Keep HA's own slot checks.
@@ -226,45 +252,57 @@ class ProxyClient(BleakClientWithServiceCache):
             )
         pick = "ha_score"
         paths = None
-        if scanner.connector and (self._tried_proxies or self._avoid_proxies):
+        free = None
+        active_proxy_count = None
+        if scanner.connector:
             paths = manager.async_scanner_devices_by_address(ble_device.address, True)
             free = available_proxies(paths)
+            now = monotonic()
             excluded = self._tried_proxies | self._avoid_proxies
             remaining = free - excluded
             if not remaining:
-                pick = (
-                    "avoid_fallback"
-                    if self._avoid_proxies and not self._tried_proxies
-                    else "wrap_around"
-                )
+                if self._avoid_proxies and not self._tried_proxies:
+                    pick = "avoid_fallback"
+                elif self._tried_proxies or self._avoid_proxies:
+                    pick = "wrap_around"
                 self._tried_proxies = frozenset()
                 self._avoid_proxies = frozenset()
+                remaining = free
             elif scanner.source not in remaining:
                 return None
-            elif len(self._tried_proxies) == 1 and len(remaining) > 1:
+            fresh_remaining = fresh_proxies(paths, ble_device.address, remaining, now)
+            if fresh_remaining and scanner.source not in fresh_remaining:
+                return None
+            pool = fresh_remaining or remaining
+            active_proxy_count = len(
+                fresh_proxies(paths, ble_device.address, free, now) or free
+            )
+            if len(self._tried_proxies) == 1 and len(pool) > 1:
                 # Old failure penalties can put the strongest proxy last for
                 # many requests. Give it one chance if it still hears the knob.
                 eligible = free - self._avoid_proxies
+                if fresh_remaining:
+                    eligible = fresh_proxies(paths, ble_device.address, eligible, now)
                 strongest = max(
                     (p for p in paths if p.scanner.source in eligible),
                     key=lambda path: path.advertisement.rssi,
                 ).scanner
                 heard = strongest.discovered_device_timestamps.get(ble_device.address)
                 if (
-                    strongest.source in remaining
+                    strongest.source in pool
                     and strongest.source != scanner.source
                     and not strongest.connections_in_progress()
                     and heard is not None
-                    and monotonic() - heard <= UNLOCK_TIMEOUT
+                    and now - heard <= UNLOCK_TIMEOUT
                 ):
                     return None
                 if (
                     strongest.source == scanner.source
                     and heard is not None
-                    and monotonic() - heard <= UNLOCK_TIMEOUT
+                    and now - heard <= UNLOCK_TIMEOUT
                 ):
                     pick = "strongest_rescue"
-            elif self._avoid_proxies and not self._tried_proxies:
+            elif self._avoid_proxies and not self._tried_proxies and pick == "ha_score":
                 pick = "avoid_redirect"
         backend = super()._async_get_backend_for_ble_device(
             manager, scanner, ble_device
@@ -298,9 +336,14 @@ class ProxyClient(BleakClientWithServiceCache):
             alloc = get_alloc() if callable(get_alloc) else None
             slots = f"{alloc.free}/{alloc.slots}" if alloc and alloc.slots else None
             boosted = False
+            can_boost = (
+                not trace.access
+                or active_proxy_count is None
+                or active_proxy_count <= 2
+            ) if trace is not None else False
             if (
                 self._attempt_timeout_cm is not None
-                and trace is not None
+                and can_boost
                 and rssi is not None
                 and rssi <= WEAK_SIGNAL_DBM
                 and self.weak_attempt_timeout > self.attempt_timeout
@@ -366,17 +409,23 @@ class ProxyClient(BleakClientWithServiceCache):
         finally:
             self._attempt_timeout_cm = None
             elapsed = loop.time() - started
+            selected = self._selected_proxy or {}
+            source = selected.get("source")
             if trace is not None:
                 trace.attempts += 1
                 attempt_no = trace.attempts
                 title = trace.title
+                if source:
+                    if outcome == "opened":
+                        trace.opened_proxy = source
+                        trace.failed_proxies.discard(source)
+                    else:
+                        trace.failed_proxies.add(source)
             else:
                 attempt_no = len(self._tried_proxies)
                 title = getattr(self, "address", "K01")
             if _LOGGER.isEnabledFor(logging.DEBUG):
-                selected = self._selected_proxy or {}
-                proxy = selected.get("name") or selected.get("source") or "unknown"
-                source = selected.get("source")
+                proxy = selected.get("name") or source or "unknown"
                 proxy_label = (
                     f"{proxy} ({source})" if source and source not in proxy else proxy
                 )
@@ -486,6 +535,18 @@ class KnobCoordinator(DataUpdateCoordinator):
         self.cancel_retry = None
         self.cancel_stagger = None
         self.missed_refreshes = 0
+        self.recent_proxy_failures: dict[str, float] = {}
+
+    def _active_cooldown_proxies(self):
+        now = monotonic()
+        expired = [
+            source
+            for source, failed_at in self.recent_proxy_failures.items()
+            if now - failed_at >= FAILED_PROXY_COOLDOWN
+        ]
+        for source in expired:
+            self.recent_proxy_failures.pop(source, None)
+        return frozenset(self.recent_proxy_failures)
 
     @property
     def supports_battery(self):
@@ -781,6 +842,7 @@ class KnobCoordinator(DataUpdateCoordinator):
         address = self.profile.address
         key, target = request or (None, None)
         partial = "unlocked" not in self.profile.status_fields
+        effective_avoid = avoid_proxies | self._active_cooldown_proxies()
         if trace is None:
             kind = (
                 "refresh"
@@ -792,12 +854,12 @@ class KnobCoordinator(DataUpdateCoordinator):
                 kind,
                 access=access,
                 deadline=deadline,
-                avoid_proxies=avoid_proxies,
+                avoid_proxies=effective_avoid,
             )
         else:
             trace.access = access
             trace.deadline = deadline
-            trace.avoid_proxies = avoid_proxies
+            trace.avoid_proxies = effective_avoid
         loop = asyncio.get_running_loop()
         for attempt in range(2):
             if deadline is not None and loop.time() >= deadline:
@@ -835,23 +897,34 @@ class KnobCoordinator(DataUpdateCoordinator):
                     self.hass, address, connectable=True
                 )
                 free = available_proxies(paths)
+                now = monotonic()
+                fresh_free = fresh_proxies(paths, address, free, now)
+                active_proxies = fresh_free or free
+                usable_paths = [
+                    path
+                    for path in paths
+                    if (
+                        not path.scanner.connector
+                        or path.scanner.source in active_proxies
+                    )
+                ]
+                fresh_usable = [
+                    path
+                    for path in usable_paths
+                    if _is_fresh(path.scanner, address, now)
+                ]
                 best = max(
-                    (
-                        path.advertisement.rssi
-                        for path in paths
-                        if not path.scanner.connector or path.scanner.source in free
-                    ),
+                    (path.advertisement.rssi for path in (fresh_usable or usable_paths)),
                     default=None,
                 )
                 weak = best is not None and best <= WEAK_SIGNAL_DBM
                 if access:
                     lock.client_class = AccessClient
                     if weak:
-                        lock.client_class = (
-                            MultiProxyAccessClient
-                            if len(free) > 1
-                            else WeakSignalAccessClient
-                        )
+                        if len(active_proxies) == 2:
+                            lock.client_class = MultiProxyAccessClient
+                        elif len(active_proxies) < 2:
+                            lock.client_class = WeakSignalAccessClient
                 elif len(free) > 1:
                     lock.client_class = WeakSignalProxyClient if weak else ProxyClient
                 if _LOGGER.isEnabledFor(logging.DEBUG):
@@ -861,15 +934,18 @@ class KnobCoordinator(DataUpdateCoordinator):
                     )
                     limit_text = f"{limit:.2f}s" if limit is not None else "default"
                     avoid_text = (
-                        f", avoid={sorted(avoid_proxies)}" if avoid_proxies else ""
+                        f", avoid={sorted(effective_avoid)}"
+                        if effective_avoid
+                        else ""
                     )
                     _LOGGER.debug(
-                        "%s: K01 session (%s, new, strongest %s dBm, limit %s, free=%d%s, routes=[%s])",
+                        "%s: K01 session (%s, new, strongest %s dBm, limit %s, free=%d, fresh=%d%s, routes=[%s])",
                         self.config_entry.title,
                         trace.kind,
                         best,
                         limit_text,
                         len(free),
+                        len(fresh_free),
                         avoid_text,
                         routes,
                     )
@@ -1037,6 +1113,11 @@ class KnobCoordinator(DataUpdateCoordinator):
                     ) from exc
             finally:
                 _SESSION_TRACE.reset(trace_token)
+                now = monotonic()
+                for failed_source in trace.failed_proxies:
+                    self.recent_proxy_failures[failed_source] = now
+                if trace.opened_proxy:
+                    self.recent_proxy_failures.pop(trace.opened_proxy, None)
                 if trace.proxy_name or trace.proxy_source:
                     lock.proxy_name = trace.proxy_name
                     lock.proxy_source = trace.proxy_source
@@ -1056,8 +1137,12 @@ class KnobCoordinator(DataUpdateCoordinator):
         if request in self.pending:
             raise ServiceValidationError("This K01 command is already in progress")
         deadline = None
-        if action == "unlock" or (action == "auto-lock" and not target):
-            if (key, not target) in self.pending:
+        if request in ACCESS_REQUESTS:
+            if self.pending & ACCESS_REQUESTS:
+                raise ServiceValidationError(
+                    "A K01 access command is already in progress"
+                )
+            if self.pending & LOCKING_REQUESTS:
                 raise ServiceValidationError("A K01 locking command is in progress")
             deadline = asyncio.get_running_loop().time() + UNLOCK_TIMEOUT
         self.pending.add(request)
@@ -1178,7 +1263,7 @@ class KnobCoordinator(DataUpdateCoordinator):
             changed.clear()
             loop = asyncio.get_running_loop()
             if deadline is not None:
-                if (key, not target) in self.pending:
+                if self.pending & LOCKING_REQUESTS:
                     raise ServiceValidationError(
                         f"{description} superseded before sending"
                     )
@@ -1200,7 +1285,7 @@ class KnobCoordinator(DataUpdateCoordinator):
                 nonlocal attempted, tx_started
                 now = loop.time()
                 if deadline is not None:
-                    if (key, not target) in self.pending:
+                    if self.pending & LOCKING_REQUESTS:
                         raise ServiceValidationError(
                             f"{description} superseded before sending"
                         )

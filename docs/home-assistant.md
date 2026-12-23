@@ -175,17 +175,19 @@ not yet been sent, including time queued behind other work. Once GATT
 transmission begins on an authenticated link before that deadline, the
 integration allows a bounded 6-second confirmation window for the command
 acknowledgement and matching lock report rather than cancelling mid-write;
-it never reconnects to initiate an expired access write. Duplicate commands
-in progress are rejected. Different knobs can connect independently. For
-Unlock and disabling auto-lock, a Bluetooth connection attempt normally
-gets 3.25 seconds, or up to 4.9 seconds when Home Assistant selects a
-proxy whose signal is −80 dBm or weaker (bounded by the remaining deadline).
-If the strongest available signal is −80 dBm or weaker and at least two
-proxies can connect, the integration allows 4.9 seconds per attempt so
-each proxy has time to connect. With fewer free proxies and a weak signal,
-the limit is 7 seconds. The estimate uses existing Bluetooth advertisements.
+it never reconnects to initiate an expired access write. Duplicate or
+overlapping access commands in progress on the same lock are rejected.
+Different knobs can connect independently. For Unlock and disabling
+auto-lock, a Bluetooth connection attempt gets 3.25 seconds when a strong
+proxy is available or at least three fresh proxies can connect, 4.9 seconds
+when only two weak (`<= −80 dBm`) proxies are available (or when Home
+Assistant picks a weak proxy with two or fewer active proxies), and 7 seconds
+with a single weak proxy. The estimate uses existing Bluetooth advertisements.
 It adds no polling. Home Assistant ranks the adapters and proxies again
-on retry. Connection attempts try each free proxy before repeating one.
+on retry. Connection attempts prefer proxies that heard the lock within
+30 seconds over stale advertisements, temporarily cool down recently timed-out
+proxies for 20 seconds per lock (with immediate fallback if no other proxy is
+free), and try each free proxy before repeating one.
 If earlier failures pushed the strongest proxy down the list, the first
 retry gives it a chance when it has heard the knob within ten seconds,
 has a free slot and is not already trying to connect. This preference

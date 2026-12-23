@@ -548,6 +548,13 @@ async def main():
                         assert "already in progress" in str(exc)
                     else:
                         raise AssertionError("Duplicate disable accepted")
+                    try:
+                        async with asyncio.timeout(0.2):
+                            await call("lock", "unlock")
+                    except HomeAssistantError as exc:
+                        assert "already in progress" in str(exc)
+                    else:
+                        raise AssertionError("Overlapping unlock accepted")
                     restore = asyncio.create_task(runtime.set_value(*enable))
                     await asyncio.sleep(0)
                 try:
@@ -598,12 +605,20 @@ async def main():
             assert not runtime.pending and not FakeKnob.active
             assert hass.states.get("switch.desk_auto_lock").state == "on"
 
-            def route(name, rssi, free=True):
+            def route(name, rssi, free=True, age=None):
+                from time import monotonic
+
+                attrs = {
+                    "source": name,
+                    "connector": SimpleNamespace(can_connect=lambda: free),
+                }
+                if age is not None:
+                    attrs["discovered_device_timestamps"] = {
+                        PROFILE["address"]: monotonic() - age
+                    }
                 return SimpleNamespace(
                     advertisement=SimpleNamespace(rssi=rssi),
-                    scanner=SimpleNamespace(
-                        source=name, connector=SimpleNamespace(can_connect=lambda: free)
-                    ),
+                    scanner=SimpleNamespace(**attrs),
                 )
 
             weak = route("first", -91)
@@ -619,6 +634,18 @@ async def main():
                     coordinator.WeakSignalAccessClient,
                 ),
                 ([weak, route("second", -95)], coordinator.MultiProxyAccessClient),
+                (
+                    [weak, route("second", -95), route("third", -96)],
+                    coordinator.AccessClient,
+                ),
+                (
+                    [
+                        route("ghost", -70, age=160),
+                        route("fresh1", -91, age=3),
+                        route("fresh2", -95, age=5),
+                    ],
+                    coordinator.MultiProxyAccessClient,
+                ),
             ):
                 await runtime.close_idle()
                 paths.return_value = routes
@@ -905,6 +932,32 @@ async def main():
                 (("auto_lock", True), frozenset({"bedroom_left"})),
                 (("auto_lock", True), frozenset()),
             ], seen_avoid
+
+            # Recent proxy timeouts are cooled down across back-to-back
+            # sessions and cleared once that proxy succeeds.
+            seen_trace_avoid = []
+
+            async def cooldown_update(knob):
+                trace = coordinator._SESSION_TRACE.get()
+                seen_trace_avoid.append(trace.avoid_proxies)
+                if len(seen_trace_avoid) == 1:
+                    trace.failed_proxies.add("stairs")
+                else:
+                    trace.opened_proxy = "stairs"
+                await update(knob)
+
+            await runtime.close_idle()
+            with patch.object(FakeKnob, "update", cooldown_update):
+                await runtime.async_refresh()
+                assert "stairs" in runtime.recent_proxy_failures
+                await runtime.async_refresh()
+                assert "stairs" not in runtime.recent_proxy_failures
+                await runtime.async_refresh()
+            assert seen_trace_avoid == [
+                frozenset(),
+                frozenset({"stairs"}),
+                frozenset(),
+            ], seen_trace_avoid
             await runtime.async_refresh()
 
             for entity, service, args, expected in (

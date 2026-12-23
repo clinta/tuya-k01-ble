@@ -181,8 +181,8 @@ async def main():
         assert all(s.connections_in_progress() == 0 for s in scanners.values())
 
     # AccessClient boosts the per-attempt timeout when HA selects a weak
-    # (<= -80 dBm) proxy even though a stronger penalized proxy exists,
-    # while keeping the shorter timeout on a strong chosen proxy.
+    # (<= -80 dBm) proxy with <= 2 active proxies, while keeping the shorter
+    # timeout on a strong proxy or when >= 3 fresh proxies can rotate.
     class SlowBackend:
         def __init__(self, device, **kwargs):
             self.source = device.details["source"]
@@ -190,19 +190,38 @@ async def main():
 
         async def connect(self, *args, **kwargs):
             attempts.append(self.source)
-            await asyncio.sleep(0.06 if self.source == slow_source else 0.01)
+            await asyncio.sleep(0.06 if self.source in slow_sources else 0.01)
             self.is_connected = True
 
-    for scenario, slow_source, penalize_primary, expected in (
-        ("weak_boosted", "fallback", True, ["fallback"]),
-        ("strong_not_boosted", "primary", False, ["primary", "fallback"]),
+    for scenario, routes, slow_sources, penalize_primary, expected in (
+        (
+            "weak_boosted_2_proxies",
+            (("primary", -75), ("fallback", -88)),
+            {"fallback"},
+            True,
+            ["fallback"],
+        ),
+        (
+            "weak_not_boosted_3_proxies",
+            (("primary", -75), ("fallback", -88), ("third", -92)),
+            {"fallback", "primary"},
+            True,
+            ["fallback", "primary", "third"],
+        ),
+        (
+            "strong_not_boosted",
+            (("primary", -75), ("fallback", -88)),
+            {"primary"},
+            False,
+            ["primary", "fallback"],
+        ),
     ):
         manager = Manager()
         set_manager(manager)
         attempts = []
         paths = []
         scanners = {}
-        for source, signal in (("primary", -75), ("fallback", -88)):
+        for source, signal in routes:
             scanner = Scanner(
                 source,
                 source,
@@ -242,11 +261,69 @@ async def main():
             _SESSION_TRACE.reset(token)
         assert client.is_connected
         assert attempts == expected, (scenario, attempts)
+        assert trace.opened_proxy == expected[-1]
+        assert trace.failed_proxies == set(expected[:-1])
         assert all(s.connections_in_progress() == 0 for s in scanners.values())
+
+    # Prefer fresh proxies (<= FRESH_ADV_SECONDS) over stale ghost routes even
+    # when the stale route has a stronger RSSI, falling back to stale proxies
+    # only after fresh proxies fail.
+    class AgeScanner(BaseHaScanner):
+        def __init__(self, age, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._age = age
+
+        @property
+        def discovered_device_timestamps(self):
+            return {ADDRESS: monotonic() - self._age}
+
+    manager = Manager()
+    set_manager(manager)
+    attempts = []
+    expected = ["fresh1", "fresh2", "ghost"]
+    paths = []
+    scanners = {}
+    for source, signal, age in (
+        ("ghost", -82, 160),
+        ("fresh1", -90, 3),
+        ("fresh2", -95, 5),
+    ):
+        scanner = AgeScanner(
+            age,
+            source,
+            source,
+            HaBluetoothConnector(Backend, source, lambda: True),
+            True,
+        )
+        scanners[source] = scanner
+        device = BLEDevice(ADDRESS, "Desk", {"source": source})
+        adv = AdvertisementData("Desk", {}, {}, [], None, signal, ())
+        paths.append(BluetoothScannerDevice(scanner, device, adv))
+    trace = SessionTrace("Desk", "auto-lock=off", access=True)
+    token = _SESSION_TRACE.set(trace)
+    try:
+        with (
+            patch.object(AccessClient, "attempt_timeout", 0.02),
+            patch.object(AccessClient, "weak_attempt_timeout", 0.02),
+            patch.object(connector, "get_connected_devices", return_value=[]),
+            patch.object(connector, "wait_for_disconnect", return_value=None),
+        ):
+            async with asyncio.timeout(1):
+                client = await connector.establish_connection(
+                    AccessClient,
+                    paths[0].ble_device,
+                    "Desk",
+                    use_services_cache=False,
+                )
+    finally:
+        _SESSION_TRACE.reset(token)
+    assert client.is_connected
+    assert attempts == expected, attempts
+    assert all(s.connections_in_progress() == 0 for s in scanners.values())
 
     print(
         "HA proxy retry, slot availability, signal recency, failure history, "
-        "avoid_proxies and per-route weak timeout passed"
+        "avoid_proxies, freshness preference and per-route weak timeout passed"
     )
 
 
